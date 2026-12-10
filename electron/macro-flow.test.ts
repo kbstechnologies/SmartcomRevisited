@@ -72,7 +72,7 @@ describe('capture groups become variables', () => {
     expect(result.success).toBe(true)
     // The device chose the filename; without capture a button could only ever
     // reference one it already knew.
-    expect(written).toEqual(['ls -l /tmp/cap-1786982730.pcap\n'])
+    expect(written).toEqual(['ls -l /tmp/cap-1786982730.pcap\r'])
   })
 
   it('leaves an unmatched optional group unset rather than "undefined"', async () => {
@@ -94,7 +94,7 @@ describe('capture groups become variables', () => {
 
     // Unresolved placeholders pass through untouched. The word "undefined"
     // reaching a command line would be far worse than a visible placeholder.
-    expect(written).toEqual(['echo [{{TAIL}}]\n'])
+    expect(written).toEqual(['echo [{{TAIL}}]\r'])
   })
 
   it('binds captures from an if that matched', async () => {
@@ -118,7 +118,7 @@ describe('capture groups become variables', () => {
     session.emit('output', 'version 9.6 here\n')
     await run
 
-    expect(written).toEqual(['echo 9.6\n'])
+    expect(written).toEqual(['echo 9.6\r'])
   })
 })
 
@@ -150,9 +150,9 @@ describe('forEach', () => {
     )
 
     expect(written).toEqual([
-      'show int Gi1/0/1 (1)\n',
-      'show int Gi1/0/2 (2)\n',
-      'show int Gi1/0/3 (3)\n',
+      'show int Gi1/0/1 (1)\r',
+      'show int Gi1/0/2 (2)\r',
+      'show int Gi1/0/3 (3)\r',
     ])
   })
 
@@ -174,7 +174,7 @@ describe('forEach', () => {
       { ITEMS: 'a, ,b,,c,' }
     )
 
-    expect(written).toEqual(['echo a\n', 'echo b\n', 'echo c\n'])
+    expect(written).toEqual(['echo a\r', 'echo b\r', 'echo c\r'])
   })
 
   it('refuses a list longer than the limit instead of running part of it', async () => {
@@ -336,7 +336,7 @@ describe('while', () => {
     const result = await run
     expect(result.success).toBe(true)
     expect(written.length).toBeGreaterThan(0)
-    expect(written.every((line) => line === 'show status\n')).toBe(true)
+    expect(written.every((line) => line === 'show status\r')).toBe(true)
   }, 15000)
 
   it('binds captures from the pattern it finally matched', async () => {
@@ -362,7 +362,7 @@ describe('while', () => {
     session.emit('output', 'saved /tmp/cap-9.pcap\n')
     await run
 
-    expect(written).toEqual(['ls /tmp/cap-9.pcap\n'])
+    expect(written).toEqual(['ls /tmp/cap-9.pcap\r'])
   }, 15000)
 
   it('gives up as a failure rather than pretending it succeeded', async () => {
@@ -407,7 +407,7 @@ describe('built-in variables reach a running macro', () => {
       {}
     )
 
-    expect(written[0]).toMatch(/^echo \d{10}\n$/)
+    expect(written[0]).toMatch(/^echo \d{10}\r$/)
   })
 
   it('holds a built-in steady across steps, which the capture workflow needs', async () => {
@@ -441,7 +441,7 @@ describe('built-in variables reach a running macro', () => {
     )
 
     // Adding a built-in must never change what an existing button does.
-    expect(written).toEqual(['echo mine\n'])
+    expect(written).toEqual(['echo mine\r'])
   })
 
   it('exposes the session it is running against', async () => {
@@ -454,6 +454,6 @@ describe('built-in variables reach a running macro', () => {
       {}
     )
 
-    expect(written).toEqual(['echo h test\n'])
+    expect(written).toEqual(['echo h test\r'])
   })
 })

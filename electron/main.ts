@@ -5,7 +5,7 @@ import { writeFileSync, readFileSync, mkdirSync, statSync } from 'fs'
 import { stat } from 'fs/promises'
 import { keytar, getKeychainManager } from './keychain'
 import { DatabaseManager } from './database'
-import { SSHManager, buildScriptCommand, type RunningMacro } from './ssh-manager'
+import { ENTER, SSHManager, buildScriptCommand, type RunningMacro } from './ssh-manager'
 import { detectLocalShells } from './local-shells'
 import { listLibrary, readScript } from './script-library'
 import {
@@ -1432,7 +1432,7 @@ class SmartcomRevisitedApp {
               cleanup: request.data.cleanup,
             })
 
-            await this.sshManager.sendToSession(request.data.sessionId, `${line}\n`)
+            await this.sshManager.sendToSession(request.data.sessionId, `${line}${ENTER}`)
             return { success: true, data: { remotePath, name, command: line } }
           }
 
@@ -2001,7 +2001,7 @@ class SmartcomRevisitedApp {
               return { success: false, error: decision.message }
             }
 
-            const sent = this.sshManager.sendToSession(sessionId, `${command}\n`)
+            const sent = this.sshManager.sendToSession(sessionId, `${command}${ENTER}`)
             if (!sent) {
               return { success: false, error: 'The session did not accept the command.' }
             }

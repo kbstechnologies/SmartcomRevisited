@@ -73,7 +73,7 @@ describe('macro engine', () => {
     )
 
     expect(result.success).toBe(true)
-    expect(written).toEqual(['ping -c 4 10.0.0.1\n'])
+    expect(written).toEqual(['ping -c 4 10.0.0.1\r'])
   })
 
   it('falls back to field defaults when a variable is not supplied', async () => {
@@ -94,7 +94,7 @@ describe('macro engine', () => {
       {}
     )
 
-    expect(written).toEqual(['echo hello\n'])
+    expect(written).toEqual(['echo hello\r'])
   })
 
   it('leaves unknown placeholders untouched rather than blanking them', async () => {
@@ -122,7 +122,7 @@ describe('macro engine', () => {
     const result = await manager.runMacro(session.id, parent, { OUTER: 'from-parent' })
 
     expect(result.success).toBe(true)
-    expect(written).toEqual(['child sees from-parent\n'])
+    expect(written).toEqual(['child sees from-parent\r'])
   })
 
   it('runs every macro in a set via callSet, in order', async () => {
@@ -146,7 +146,7 @@ describe('macro engine', () => {
     )
 
     expect(result.success).toBe(true)
-    expect(written).toEqual(['first host1\n', 'second host1\n'])
+    expect(written).toEqual(['first host1\r', 'second host1\r'])
   })
 
   it('makes global variables available without the button declaring them', async () => {
@@ -161,7 +161,7 @@ describe('macro engine', () => {
     )
 
     expect(result.success).toBe(true)
-    expect(written).toEqual(['wget https://fake.com/log\n'])
+    expect(written).toEqual(['wget https://fake.com/log\r'])
   })
 
   it('lets a typed value and a field default beat a global of the same name', async () => {
@@ -179,7 +179,7 @@ describe('macro engine', () => {
       { HOST: 'typed-host' }
     )
 
-    expect(written).toEqual(['ssh typed-host field-site\n'])
+    expect(written).toEqual(['ssh typed-host field-site\r'])
   })
 
   it('passes globals down into a called macro', async () => {
@@ -199,7 +199,7 @@ describe('macro engine', () => {
       {}
     )
 
-    expect(written).toEqual(['curl https://fake.com/log\n'])
+    expect(written).toEqual(['curl https://fake.com/log\r'])
   })
 
   it('runs the button anyway when the globals file cannot be read', async () => {
@@ -216,7 +216,7 @@ describe('macro engine', () => {
     )
 
     expect(result.success).toBe(true)
-    expect(written).toEqual(['uptime\n'])
+    expect(written).toEqual(['uptime\r'])
   })
 
   it('detects recursion instead of looping forever', async () => {
@@ -258,7 +258,7 @@ describe('macro engine', () => {
 
     const result = await run
     expect(result.success).toBe(true)
-    expect(written).toEqual(['MATCHED\n'])
+    expect(written).toEqual(['MATCHED\r'])
   })
 
   it('treats an expect timeout inside `if` as the else branch', async () => {
@@ -327,7 +327,7 @@ describe('macro engine', () => {
 
       await asked
       expect(result.success).toBe(true)
-      expect(written).toEqual(['reboot\n'])
+      expect(written).toEqual(['reboot\r'])
     })
 
     it('stops before the guarded step when the operator says no', async () => {
@@ -488,7 +488,7 @@ describe('macro engine', () => {
     )
 
     expect(result.success).toBe(true)
-    expect(written).toEqual(['ssh 10.9.9.9\n'])
+    expect(written).toEqual(['ssh 10.9.9.9\r'])
   })
 
   it('dismissing an inline form stops the run without sending anything further', async () => {
@@ -610,7 +610,7 @@ describe('one macro per session', () => {
     )
 
     expect(other.success).toBe(true)
-    expect(b.written).toEqual(['uptime\n'])
+    expect(b.written).toEqual(['uptime\r'])
 
     manager.resumeMacro(a.session.id)
     await running

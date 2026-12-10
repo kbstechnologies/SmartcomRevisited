@@ -60,6 +60,14 @@ const uuidv4 = (): string => {
 }
 
 
+/**
+ * What the Enter key sends: a carriage return, exactly as xterm sends it when
+ * the operator types. A bare line feed only worked where a Unix pty translated
+ * it (bash over SSH). PowerShell's PSReadLine treats LF as "new line inside
+ * this command", so a button's text sat on the prompt waiting for a real Enter.
+ */
+export const ENTER = '\r'
+
 /** Transcript retained per session for assistant context. */
 const MAX_TRANSCRIPT_CHARS = 120_000
 /** Raw replay buffer per session — roughly a few screens of scrollback. */
@@ -1711,7 +1719,7 @@ export class SSHManager extends EventEmitter {
         // `base` keeps any `{{secret:NAME}}` as written; only the bytes sent to
         // the shell carry the value. The audit log records `base`.
         const wire = await this.resolveSecrets(base, 'Button step')
-        const text = step.appendEnter ? `${wire}\n` : wire
+        const text = step.appendEnter ? `${wire}${ENTER}` : wire
         const repeat = Math.max(1, step.repeat ?? 1)
 
         for (let i = 0; i < repeat; i++) {
@@ -1792,7 +1800,7 @@ export class SSHManager extends EventEmitter {
         // Typed into the session so the operator watches it run in their own
         // terminal, it lands in the session log, and `expect` blocks after this
         // one can wait on its output.
-        session.shell.write(`${line}\n`)
+        session.shell.write(`${line}${ENTER}`)
         session.lastActivity = new Date()
         commands.push(line)
         return

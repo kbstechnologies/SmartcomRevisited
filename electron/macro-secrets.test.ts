@@ -58,7 +58,7 @@ describe('password manager references in buttons', () => {
     )
 
     expect(result.success).toBe(true)
-    expect(written).toEqual(['sudo -i\n', 'Tr0ub4dor&3\n'])
+    expect(written).toEqual(['sudo -i\r', 'Tr0ub4dor&3\r'])
     expect(result.commands).toEqual(['sudo -i', '{{secret:SUDO_NKIRK}}'])
     expect(JSON.stringify(result)).not.toContain('Tr0ub4dor')
   })
