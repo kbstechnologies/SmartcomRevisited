@@ -7,6 +7,7 @@ import { ArrowDownIcon } from '@heroicons/react/24/solid'
 // scroll, which renders as a blank terminal that never advances.
 import '@xterm/xterm/css/xterm.css'
 import { useStore } from '../store/useStore'
+import { contextMenuAction, shouldCopyOnSelect } from '../shared/terminal-mouse'
 import { primeSessionHistory, subscribeToSession } from '../lib/sessionStream'
 import { noteKeystrokes, noteOutput } from '../lib/commandLine'
 
@@ -92,6 +93,36 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
     setScrolledBack(away)
   }
 
+  /**
+   * A URL in the output goes to the clipboard, never to a browser.
+   *
+   * The default web-links handler calls `window.open`, which the main process
+   * turns into `shell.openExternal`. On a Windows box with no http
+   * association — a fleet machine, a locked-down build — that resolves to the
+   * Microsoft Store rather than a browser, so the click appears to do nothing.
+   * Copying is also what is usually wanted: the link is being read off a
+   * remote host to be pasted somewhere else.
+   */
+  const [copiedLink, setCopiedLink] = useState<string | null>(null)
+  const copiedLinkTimer = useRef<number | null>(null)
+
+  const copyLink = (uri: string) => {
+    void window.electronAPI.invoke('clipboard:write', { text: uri })
+    setCopiedLink(uri)
+    if (copiedLinkTimer.current !== null) window.clearTimeout(copiedLinkTimer.current)
+    copiedLinkTimer.current = window.setTimeout(() => {
+      copiedLinkTimer.current = null
+      setCopiedLink(null)
+    }, 2200)
+  }
+
+  useEffect(
+    () => () => {
+      if (copiedLinkTimer.current !== null) window.clearTimeout(copiedLinkTimer.current)
+    },
+    [],
+  )
+
   const jumpToPresent = () => {
     const xterm = xtermRef.current
     if (!xterm) return
@@ -119,7 +150,12 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
 
     const fitAddon = new FitAddon()
     xterm.loadAddon(fitAddon)
-    xterm.loadAddon(new WebLinksAddon())
+    xterm.loadAddon(
+      new WebLinksAddon((event, uri) => {
+        event.preventDefault()
+        copyLink(uri)
+      }),
+    )
 
     xtermRef.current = xterm
     fitAddonRef.current = fitAddon
@@ -222,9 +258,17 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
 
     const handleContextMenu = (event: MouseEvent) => {
       event.preventDefault()
-      void copySelection().then((copied) => {
-        if (!copied) void pasteClipboard()
-      })
+
+      // `contextMenuAction` owns the rule and says why: with copy-on-select
+      // on this always pastes, because the highlight was copied when it was
+      // made and is still lit long afterwards.
+      if (contextMenuAction(copyOnSelectRef.current, xterm.getSelection()) === 'copy') {
+        void copySelection()
+        return
+      }
+
+      xterm.clearSelection()
+      void pasteClipboard()
     }
     container.addEventListener('contextmenu', handleContextMenu)
 
@@ -237,16 +281,47 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
      * selection. The selection is deliberately *not* cleared afterwards: the
      * highlight is how you can see what you just took.
      *
+     * Only a drag that *started* with the left button in this terminal
+     * qualifies. Without that, any mouseup over the pane copied whatever
+     * happened to still be highlighted — including the right mousedown that
+     * opens the context menu, which xterm pointedly does not clear the
+     * selection for. A highlight left over from earlier would then be written
+     * back over the clipboard the moment you right-clicked to paste something
+     * copied elsewhere in Windows.
+     *
      * An empty selection is ignored, so an ordinary click to focus a pane
      * never clobbers what is already on the clipboard.
      */
-    const handleMouseUp = () => {
-      if (!copyOnSelectRef.current) return
+    let dragging = false
+    const handleMouseDown = (event: MouseEvent) => {
+      if (event.button === 0) dragging = true
+    }
+
+    const handleMouseUp = (event: MouseEvent) => {
+      const wasDragging = dragging
+      dragging = false
+      // Every click anywhere in the window reaches this listener, so nothing
+      // is asked of xterm until the gesture could plausibly be a selection.
+      if (!wasDragging) return
       const selection = xterm.getSelection()
-      if (!selection) return
+      const copy = shouldCopyOnSelect({
+        copyOnSelect: copyOnSelectRef.current,
+        dragging: wasDragging,
+        button: event.button,
+        selection,
+      })
+      if (!copy) return
       void window.electronAPI.invoke('clipboard:write', { text: selection })
     }
-    container.addEventListener('mouseup', handleMouseUp)
+
+    container.addEventListener('mousedown', handleMouseDown)
+    // The mouseup goes on the document, as xterm's own selection listener
+    // does and for the same reason: dragging past the bottom of the pane is
+    // how you select more than a screenful, and that release lands outside the
+    // container, which never saw the mouseup at all. `dragging` keeps one
+    // terminal from copying for a drag that began in another.
+    const ownerDocument = container.ownerDocument
+    ownerDocument.addEventListener('mouseup', handleMouseUp)
 
     xterm.attachCustomKeyEventHandler((event) => {
       if (event.type !== 'keydown' || !event.ctrlKey || !event.shiftKey) return true
@@ -336,7 +411,8 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
       cancelAnimationFrame(raf)
       observer.disconnect()
       container.removeEventListener('contextmenu', handleContextMenu)
-      container.removeEventListener('mouseup', handleMouseUp)
+      container.removeEventListener('mousedown', handleMouseDown)
+      ownerDocument.removeEventListener('mouseup', handleMouseUp)
       window.electronAPI.off('session-status-changed', handleStatus)
       unsubscribe()
       detachViewportScroll()
@@ -378,6 +454,11 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
   return (
     <div className="relative h-full w-full">
       <div ref={containerRef} className="terminal-pane h-full w-full" />
+      {copiedLink && (
+        <div className="pointer-events-none absolute bottom-3 left-1/2 z-10 max-w-[70%] -translate-x-1/2 truncate rounded-full bg-slate-800/95 px-3 py-1.5 text-xs text-slate-100 shadow-lg backdrop-blur">
+          Copied to clipboard — {copiedLink}
+        </div>
+      )}
       {scrolledBack && (
         <button
           type="button"

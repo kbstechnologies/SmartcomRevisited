@@ -298,6 +298,18 @@ export const IpcRequestSchema = z.discriminatedUnion('channel', [
     channel: z.literal('secrets:delete'),
     data: z.object({ service: z.string(), account: z.string() }),
   }),
+  // Password manager (values never cross back to the renderer)
+  z.object({ channel: z.literal('passwords:list'), data: z.any().optional() }),
+  z.object({
+    channel: z.literal('passwords:save'),
+    data: z.object({
+      name: z.string().min(1).max(64),
+      username: z.string().max(200).optional(),
+      note: z.string().max(2000).optional(),
+      password: z.string().max(4096).optional(),
+    }),
+  }),
+  z.object({ channel: z.literal('passwords:delete'), data: z.object({ name: z.string() }) }),
 
   // SSH keys
   z.object({ channel: z.literal('keys:list'), data: z.any().optional() }),

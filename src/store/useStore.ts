@@ -72,6 +72,7 @@ export type AppDialog =
   | 'about'
   | 'scripts'
   | 'globals'
+  | 'passwords'
   | 'cloud'
   | null
 
@@ -534,6 +535,8 @@ interface AppStore {
     passphrase?: string
     comment: string
   }) => Promise<SshKey>
+  /** Opens a file picker and returns the chosen text file, or null if cancelled. */
+  pickTextFile: () => Promise<{ path: string; contents: string } | null>
   deleteSshKey: (id: string) => Promise<boolean>
   exportSshKey: (id: string) => Promise<string>
   deploySshKey: (input: {
@@ -1327,6 +1330,15 @@ const useStore = create<AppStore>((set, get) => ({
     const key = await invoke<SshKey>('keys:import', input)
     await get().loadSshKeys()
     return key
+  },
+
+  pickTextFile: async () => {
+    const response = await window.electronAPI.invoke<{ path: string; contents: string }>(
+      'dialog:pick-file'
+    )
+    if (response.success) return response.data ?? null
+    if (response.error === 'Selection cancelled') return null
+    throw new Error(response.error || 'Could not open that file')
   },
 
   deleteSshKey: async (id) => {

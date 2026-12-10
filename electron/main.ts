@@ -1,7 +1,7 @@
-import { app, BrowserWindow, ipcMain, shell, dialog, clipboard } from 'electron'
+import { app, BrowserWindow, Menu, ipcMain, shell, dialog, clipboard } from 'electron'
 import { basename, join } from 'path'
 import { hostname } from 'os'
-import { writeFileSync, readFileSync, mkdirSync } from 'fs'
+import { writeFileSync, readFileSync, mkdirSync, statSync } from 'fs'
 import { stat } from 'fs/promises'
 import { keytar, getKeychainManager } from './keychain'
 import { DatabaseManager } from './database'
@@ -38,6 +38,8 @@ import { APP_NAME, REPOSITORY_URL, VAULT_SERVICE } from '../src/shared/constants
 import { UpdateService, packageKind } from './updater'
 import { migrateLegacyUserData } from './migrate-legacy-data'
 import { WindowManager } from './window-manager'
+import { buildEditMenuTemplate } from './edit-context-menu'
+import { resolveShippedButtonSetsDir, seedShippedButtonSets } from './shipped-button-sets'
 import { Assistant } from './ai/assistant'
 import { listOllamaModels } from './ai/providers'
 import { AiSettingsSchema, type AiSettings } from '../src/shared/ai'
@@ -48,6 +50,7 @@ import { isTldrPlatform } from '../src/shared/tldr'
 import { CloudService } from './cloud/cloud-service'
 import { SyncService } from './cloud/sync-service'
 import { SftpService } from './sftp/sftp-service'
+import { PasswordStore } from './password-store'
 import type { SftpQueueState } from '../src/shared/sftp'
 import {
   CloudSettingsSchema,
@@ -81,6 +84,8 @@ class SmartcomRevisitedApp {
   private mainWindow: BrowserWindow | null = null
   private db!: DatabaseManager
   private sshManager!: SSHManager
+  /** Password manager: named secrets used by reference, `{{secret:NAME}}`. */
+  private passwords!: PasswordStore
   private windows!: WindowManager
   private assistant!: Assistant
   private tldr!: TldrService
@@ -119,6 +124,22 @@ class SmartcomRevisitedApp {
 
     this.db = new DatabaseManager()
 
+    // First run: import the button library that ships in resources/ButtonSets.
+    try {
+      const seed = seedShippedButtonSets(
+        this.db,
+        resolveShippedButtonSetsDir({
+          isPackaged: app.isPackaged,
+          resourcesPath: process.resourcesPath,
+          appPath: app.getAppPath(),
+        })
+      )
+      if (seed.seeded) console.log(`Seeded ${seed.sets} shipped button sets (${seed.macros} buttons) from ${seed.files.length} bundles`)
+      seed.errors.forEach((e) => console.warn(`Shipped button set ${e.file} skipped: ${e.error}`))
+    } catch (error) {
+      console.error('Seeding shipped button sets failed:', error)
+    }
+
     const settings = this.db.getAllSettings()
     const logDirectory = settings.sessionLogDir || join(app.getPath('userData'), 'session-logs')
 
@@ -149,6 +170,15 @@ class SmartcomRevisitedApp {
     // Read per run rather than captured once, so changing the folder in
     // Settings takes effect on the next button press.
     this.sshManager.setTransferDirProvider(() => this.transferRoot())
+
+    // Password manager. Values live in the OS keystore beside every other
+    // secret; the renderer only ever lists names. Read at send/connect time.
+    this.passwords = new PasswordStore(
+      join(app.getPath('userData'), 'passwords.json'),
+      keytar,
+      VAULT_SERVICE
+    )
+    this.sshManager.setSecretValueProvider((names) => this.passwords.values(names))
 
     this.sshManager.setPrivateKeyProvider(async (keyId) => {
       const privateKey = await keytar.getPassword(VAULT_SERVICE, keyVaultAccount(keyId))
@@ -490,6 +520,17 @@ class SmartcomRevisitedApp {
   }
 
   private setupEventHandlers() {
+    // Right-click Cut/Copy/Paste in text fields, for the main window and every
+    // detached terminal window. Electron has no such menu of its own; see
+    // edit-context-menu.ts.
+    app.on('web-contents-created', (_event, contents) => {
+      contents.on('context-menu', (_menuEvent, params) => {
+        const template = buildEditMenuTemplate(params)
+        if (template.length === 0) return
+        const window = BrowserWindow.fromWebContents(contents) ?? undefined
+        Menu.buildFromTemplate(template).popup({ window })
+      })
+    })
     app.on('ready', () => {
       this.initServices()
       this.setupIpcHandlers()
@@ -1442,12 +1483,19 @@ class SmartcomRevisitedApp {
             }
 
           case 'macros:run': {
-            const { macroId, sessionId, variables } = request.data
-            const macro = this.db.getMacro(macroId)
+            const { macroId, sessionId, variables, fromStep, toStep } = request.data
+            const stored = this.db.getMacro(macroId)
             const session = this.sshManager.getSession(sessionId)
 
-            if (!macro) return { success: false, error: 'Macro not found' }
+            if (!stored) return { success: false, error: 'Macro not found' }
             if (!session) return { success: false, error: 'Session not found' }
+
+            // A button with Open host / Broadcast steps runs in stretches: the
+            // window does those steps and sends the ones between them here.
+            const macro =
+              fromStep !== undefined || toStep !== undefined
+                ? { ...stored, steps: stored.steps.slice(fromStep ?? 0, toStep ?? stored.steps.length) }
+                : stored
 
             const result = await this.sshManager.runMacro(sessionId, macro, variables)
 
@@ -1756,6 +1804,20 @@ class SmartcomRevisitedApp {
             await keytar.deletePassword(request.data.service, request.data.account)
             return { success: true, data: { success: true } }
 
+          // ------------------------------------------------- password manager
+          // Names and notes only. There is deliberately no channel that returns
+          // a value: a stored password is used by reference, never shown.
+          case 'passwords:list':
+            return { success: true, data: this.passwords.list() }
+
+          case 'passwords:save': {
+            const entry = await this.passwords.save(request.data)
+            return { success: true, data: entry }
+          }
+
+          case 'passwords:delete':
+            return { success: true, data: { removed: await this.passwords.remove(request.data.name) } }
+
           // ---------------------------------------------------------- dialogs
           case 'dialog:pick-directory': {
             const result = await dialog.showOpenDialog(this.mainWindow!, {
@@ -1775,6 +1837,11 @@ class SmartcomRevisitedApp {
               return { success: false, error: 'Selection cancelled' }
             }
             const path = result.filePaths[0]
+            // Callers want a text file (a key, a script); refuse anything big
+            // enough to stall the IPC channel if the wrong file is picked.
+            if (statSync(path).size > 1024 * 1024) {
+              return { success: false, error: 'That file is larger than 1 MB.' }
+            }
             return {
               success: true,
               data: { path, contents: readFileSync(path, 'utf8') },

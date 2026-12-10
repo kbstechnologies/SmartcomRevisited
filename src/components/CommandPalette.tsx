@@ -5,6 +5,8 @@ import { clsx } from 'clsx'
 import VariableForm from './VariableForm'
 import { resolveFields, type FormField, type Macro } from '@shared/types'
 import { macroTargets } from '../lib/macroTargets'
+import { runSessionControlButton } from '../lib/runButton'
+import { hasSessionControl, opensOwnHosts } from '@shared/session-control'
 
 interface CommandPaletteProps {
   isOpen: boolean
@@ -77,7 +79,8 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
           // Same targeting as the button panel: broadcast on means every
           // connected session, off means the focused one.
           const targets = macroTargets(sessions, activeSessionId, broadcastInput)
-          if (targets.length === 0) {
+          // A button that opens its own hosts needs no session up front.
+          if (targets.length === 0 && !opensOwnHosts(macro)) {
             alert('No connected session. Please connect to a server first.')
             return
           }
@@ -91,6 +94,12 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
           }
 
           try {
+            if (hasSessionControl(macro)) {
+              onClose()
+              const outcome = await runSessionControlButton(macro, {})
+              if (!outcome.success) console.error(`${macro.name}: ${outcome.error}`)
+              return
+            }
             await Promise.all(
               targets.map((target) =>
                 runMacro({ macroId: macro.id!, sessionId: target.id, variables: {} })
@@ -143,6 +152,21 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
       ),
     },
 
+    {
+      id: 'open-passwords',
+      title: 'Password Manager',
+      description: 'Saved passwords used as {{secret:NAME}}',
+      category: 'settings' as const,
+      action: () => {
+        setActiveDialog('passwords')
+        onClose()
+      },
+      icon: (
+        <div className="w-8 h-8 bg-amber-600 rounded-lg flex items-center justify-center">
+          <span className="text-lg">🔒</span>
+        </div>
+      ),
+    },
     {
       id: 'open-globals',
       title: 'Global Variables',
@@ -314,7 +338,13 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
         onCancel={() => setPendingMacro(null)}
         onSubmit={(variables) => {
           const macroId = pendingMacro.macro.id!
+          const pending = pendingMacro.macro
           setPendingMacro(null)
+          if (hasSessionControl(pending)) {
+            void runSessionControlButton(pending, variables)
+            onClose()
+            return
+          }
           // One answer, every target — see macroTargets.
           for (const target of macroTargets(sessions, activeSessionId, broadcastInput)) {
             void runMacro({ macroId, sessionId: target.id, variables })

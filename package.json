@@ -1,7 +1,7 @@
 {
   "name": "smartcom-revisited",
   "productName": "Smartcom Revisited",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "description": "Cross-platform SSH terminal with macro buttons and logging",
   "author": {
     "name": "Smartcom Revisited Project",
@@ -112,6 +112,15 @@
       "output": "release",
       "buildResources": "build"
     },
+    "extraResources": [
+      {
+        "from": "ButtonSets",
+        "to": "ButtonSets",
+        "filter": [
+          "*.buttons.json"
+        ]
+      }
+    ],
     "files": [
       "dist/**/*",
       "dist-electron/**/*",

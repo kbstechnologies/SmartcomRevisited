@@ -33,6 +33,7 @@ export default function KeyManager({ onClose }: KeyManagerProps) {
   const loadSshKeys = useStore((state) => state.loadSshKeys)
   const generateSshKey = useStore((state) => state.generateSshKey)
   const importSshKey = useStore((state) => state.importSshKey)
+  const pickTextFile = useStore((state) => state.pickTextFile)
   const deleteSshKey = useStore((state) => state.deleteSshKey)
   const exportSshKey = useStore((state) => state.exportSshKey)
   const deploySshKey = useStore((state) => state.deploySshKey)
@@ -97,6 +98,19 @@ export default function KeyManager({ onClose }: KeyManagerProps) {
       setGenPassphrase('')
       setPanel('list')
       return `Generated ${key.name} (${key.fingerprint})`
+    })
+
+  const handleChooseKeyFile = () =>
+    run(async () => {
+      const file = await pickTextFile()
+      if (!file) return ''
+      setImpKey(file.contents)
+      // id_ed25519, mykey.pem -> a sensible default name the user can change.
+      if (!impName.trim()) {
+        const base = file.path.split(/[\\/]/).pop() ?? ''
+        setImpName(base.replace(/\.(pem|key|ppk|txt)$/i, ''))
+      }
+      return `Loaded ${file.path.split(/[\\/]/).pop()}`
     })
 
   const handleImport = () =>
@@ -427,9 +441,17 @@ export default function KeyManager({ onClose }: KeyManagerProps) {
           {panel === 'import' && (
             <div className="space-y-3">
               <p className="text-xs text-gray-400">
-                Paste an existing private key (PEM or OpenSSH). The public key and fingerprint are
-                derived automatically.
+                Paste an existing private key (PEM or OpenSSH), or load it from a file. The public
+                key and fingerprint are derived automatically.
               </p>
+              <button
+                type="button"
+                onClick={handleChooseKeyFile}
+                disabled={busy}
+                className="w-full px-3 py-2 text-sm rounded bg-gray-700 text-white hover:bg-gray-600 disabled:opacity-50"
+              >
+                Choose key file...
+              </button>
               <input
                 value={impName}
                 onChange={(event) => setImpName(event.target.value)}

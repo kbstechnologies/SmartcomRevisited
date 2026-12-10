@@ -677,3 +677,197 @@ describe('one macro per session', () => {
     await run
   })
 })
+
+/**
+ * Call-and-return (Nathan, 2026-11-05: "if I send it to another button and
+ * have something after it it doesn't return to the original button").
+ *
+ * The caller's remaining steps must run once the called button finishes, at
+ * any depth and whichever block the call sits in.
+ */
+describe('callMacro returns to the caller', () => {
+  let manager: SSHManager
+
+  beforeEach(() => {
+    manager = new SSHManager('/tmp/logs')
+  })
+
+  const resolverFor = (...macros: Macro[]) => ({
+    getMacro: (id: string) => macros.find((m) => m.id === id) ?? null,
+    listMacrosInSet: (setId: string) => macros.filter((m) => m.setId === setId),
+  })
+
+  it('runs the caller’s steps after the called button, in order', async () => {
+    const { session, written } = makeFakeSession()
+    withSession(manager, session)
+    const child = macro('child', [{ type: 'send', text: 'c1' }, { type: 'send', text: 'c2' }])
+    manager.setMacroResolver(resolverFor(child))
+
+    const result = await manager.runMacro(
+      session.id,
+      macro('parent', [
+        { type: 'send', text: 'p1' },
+        { type: 'callMacro', targetMacroId: 'child' },
+        { type: 'send', text: 'p2' },
+        { type: 'send', text: 'p3' },
+      ]),
+      {}
+    )
+
+    expect(result.success).toBe(true)
+    expect(written).toEqual(['p1', 'c1', 'c2', 'p2', 'p3'])
+  })
+
+  it('returns through nested calls (A → B → C) back to each caller', async () => {
+    const { session, written } = makeFakeSession()
+    withSession(manager, session)
+    const c = macro('c', [{ type: 'send', text: 'c' }])
+    const b = macro('b', [
+      { type: 'send', text: 'b-before' },
+      { type: 'callMacro', targetMacroId: 'c' },
+      { type: 'send', text: 'b-after' },
+    ])
+    manager.setMacroResolver(resolverFor(b, c))
+
+    const result = await manager.runMacro(
+      session.id,
+      macro('a', [
+        { type: 'callMacro', targetMacroId: 'b' },
+        { type: 'send', text: 'a-after' },
+      ]),
+      {}
+    )
+
+    expect(result.success).toBe(true)
+    expect(written).toEqual(['b-before', 'c', 'b-after', 'a-after'])
+  })
+
+  it('calls the same button twice in a row and returns both times', async () => {
+    const { session, written } = makeFakeSession()
+    withSession(manager, session)
+    manager.setMacroResolver(resolverFor(macro('child', [{ type: 'send', text: 'c' }])))
+
+    await manager.runMacro(
+      session.id,
+      macro('parent', [
+        { type: 'callMacro', targetMacroId: 'child' },
+        { type: 'send', text: 'between' },
+        { type: 'callMacro', targetMacroId: 'child' },
+        { type: 'send', text: 'end' },
+      ]),
+      {}
+    )
+
+    expect(written).toEqual(['c', 'between', 'c', 'end'])
+  })
+
+  it('returns when the call sits inside an if branch', async () => {
+    const { session, written } = makeFakeSession()
+    withSession(manager, session)
+    manager.setMacroResolver(resolverFor(macro('child', [{ type: 'send', text: 'c' }])))
+
+    const run = manager.runMacro(
+      session.id,
+      macro('parent', [
+        {
+          type: 'if',
+          pattern: 'ready',
+          timeoutMs: 500,
+          thenSteps: [
+            { type: 'callMacro', targetMacroId: 'child' },
+            { type: 'send', text: 'then-after' },
+          ] as MacroStep[],
+        },
+        { type: 'send', text: 'parent-after' },
+      ]),
+      {}
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    session.emit('output', 'ready')
+
+    expect((await run).success).toBe(true)
+    expect(written).toEqual(['c', 'then-after', 'parent-after'])
+  })
+
+  it('returns after a callSet', async () => {
+    const { session, written } = makeFakeSession()
+    withSession(manager, session)
+    manager.setMacroResolver(
+      resolverFor(
+        macro('m1', [{ type: 'send', text: 'm1' }], { setId: 'other' }),
+        macro('m2', [{ type: 'send', text: 'm2' }], { setId: 'other' })
+      )
+    )
+
+    await manager.runMacro(
+      session.id,
+      macro('parent', [
+        { type: 'callSet', targetSetId: 'other' },
+        { type: 'send', text: 'after-set' },
+      ]),
+      {}
+    )
+
+    expect(written).toEqual(['m1', 'm2', 'after-set'])
+  })
+
+  it('names the called button and step when a step inside it fails', async () => {
+    const { session, written } = makeFakeSession()
+    withSession(manager, session)
+    const child = macro('SVN UP', [
+      { type: 'send', text: 'svn up' },
+      { type: 'expect', pattern: "'server':", timeoutMs: 20 },
+    ])
+    manager.setMacroResolver(resolverFor(child))
+
+    const result = await manager.runMacro(
+      session.id,
+      macro('Update', [
+        { type: 'callMacro', targetMacroId: 'SVN UP' },
+        { type: 'send', text: 'reload' },
+      ]),
+      {}
+    )
+
+    // The failure aborts the run — that is what stops the caller's own steps.
+    expect(result.success).toBe(false)
+    expect(result.error).toBe(
+      "in called button \"SVN UP\", step 2: Timeout waiting for pattern: 'server':"
+    )
+    expect(written).toEqual(['svn up'])
+  })
+
+  it('matches a prompt pattern even when the prompt ends in escape codes', async () => {
+    const { session, written } = makeFakeSession()
+    withSession(manager, session)
+
+    const run = manager.runMacro(
+      session.id,
+      macro('prompt', [
+        { type: 'expect', pattern: '#\\s*$', timeoutMs: 500 },
+        { type: 'send', text: 'reload' },
+      ]),
+      {}
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    session.emit('output', 'At revision 12.\r\n\u001b[01;31mroot@lb\u001b[00m:/etc/haproxy# \u001b[?2004h')
+
+    expect((await run).success).toBe(true)
+    expect(written).toEqual(['reload'])
+  })
+
+  it('refuses a button that calls itself instead of looping', async () => {
+    const { session, written } = makeFakeSession()
+    withSession(manager, session)
+    const loop = macro('loop', [
+      { type: 'send', text: 'x' },
+      { type: 'callMacro', targetMacroId: 'loop' },
+    ])
+    manager.setMacroResolver(resolverFor(loop))
+
+    const result = await manager.runMacro(session.id, loop, {})
+    expect(result.success).toBe(false)
+    expect(result.error).toMatch(/Recursive macro call/)
+    expect(written).toEqual(['x'])
+  })
+})

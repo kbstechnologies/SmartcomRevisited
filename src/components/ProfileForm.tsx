@@ -11,6 +11,7 @@ import {
   resolveProfileField,
   type ProfileVarField,
 } from '@shared/profile-vars'
+import { referencedSecrets, secretRef } from '@shared/secret-refs'
 import {
   COMMON_BAUD_RATES,
   SERIAL_FLOW_CONTROL,
@@ -655,6 +656,18 @@ export default function ProfileForm({ profile, onClose, onSave }: ProfileFormPro
                     className={inputClass}
                   />
                   <VarHint field="password" value={form.password} globals={globals} secret />
+                  {referencedSecrets(form.password).length > 0 ? (
+                    <p className="mt-1 text-xs text-gray-400">
+                      Uses {referencedSecrets(form.password).map(secretRef).join(', ')} from the password
+                      manager (keychain), filled in at connect time.
+                    </p>
+                  ) : (
+                    !form.password && (
+                      <p className="mt-1 text-xs text-gray-500">
+                        Tip: type {'{{secret:NAME}}'} to use a saved entry from the password manager.
+                      </p>
+                    )
+                  )}
                 </div>
               )}
 

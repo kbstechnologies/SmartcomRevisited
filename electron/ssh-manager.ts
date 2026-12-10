@@ -33,6 +33,7 @@ import { preparePaste, trackBracketedPaste } from '../src/shared/paste'
 import { interpolate, resolveFields } from '../src/shared/types'
 import { builtinVariables } from '../src/shared/builtin-vars'
 import { resolveProfileField, resolveProfileVars } from '../src/shared/profile-vars'
+import { referencedSecrets, resolveSecretRefs } from '../src/shared/secret-refs'
 import {
   ensureParentDir,
   formatBytes,
@@ -248,11 +249,19 @@ export type PrivateKeyProvider = (
  */
 export type GlobalVariableProvider = () => Record<string, string>
 
+/** Password-manager values for the named entries that exist (see password-store.ts). */
+export type SecretValueProvider = (names: string[]) => Promise<Record<string, string>>
+
 export interface MacroRunResult {
   success: boolean
   error?: string
   /** Every `send` step actually issued, after interpolation. */
   commands: string[]
+  /**
+   * An `exit` step ended the run early. A button split around session-control
+   * steps runs in stretches, and an exit in one stretch must stop the rest.
+   */
+  exited?: boolean
 }
 
 /** A macro in flight on one session. */
@@ -269,6 +278,24 @@ export interface RunningMacro {
 interface CallFrame {
   macroId: string
   macroName: string
+}
+
+/**
+ * A step failing inside a called button aborts the whole run, which from the
+ * outside looks like the call never came back to the caller. Naming the called
+ * button and step in the error makes the status bar say where it stopped
+ * (Nathan, 2026-11-05: "Update and Reset Haproxy" stopped at "SVN UP PTC"'s
+ * expect). Only nested frames are named, so top-level errors read as before,
+ * and an error is named once, at the innermost button.
+ */
+const NAMED_FAILURE = Symbol('namedFailure')
+
+function nameFailingCallee(error: unknown, macro: Macro, index: number, depth: number): unknown {
+  if (depth <= 1 || !(error instanceof Error)) return error
+  if ((error as any)[NAMED_FAILURE] || error.message === 'Macro cancelled') return error
+  const named = new Error(`in called button "${macro.name.trim()}", step ${index + 1}: ${error.message}`)
+  ;(named as any)[NAMED_FAILURE] = true
+  return named
 }
 
 /** Thrown by an `exit` step to unwind without marking the run as failed. */
@@ -315,6 +342,7 @@ export class SSHManager extends EventEmitter {
   private scriptProvider: ScriptProvider | null = null
   private privateKeyProvider: PrivateKeyProvider | null = null
   private globalVariableProvider: GlobalVariableProvider | null = null
+  private secretValueProvider: SecretValueProvider | null = null
   /** Root that upload and download steps are confined to. */
   private transferDirProvider: (() => string) | null = null
   private logDirectory: string
@@ -345,6 +373,24 @@ export class SSHManager extends EventEmitter {
   /** Variables every macro run inherits, from the user's globals file. */
   setGlobalVariableProvider(provider: GlobalVariableProvider) {
     this.globalVariableProvider = provider
+  }
+
+  /** Where `{{secret:NAME}}` references are read from: the password manager. */
+  setSecretValueProvider(provider: SecretValueProvider) {
+    this.secretValueProvider = provider
+  }
+
+  /**
+   * Swaps `{{secret:NAME}}` for its value, or throws naming what is missing.
+   *
+   * Called only at the moment bytes go to the SSH client or the shell, so the
+   * reference — not the value — is what every log, export and audit row sees.
+   */
+  async resolveSecrets(text: string, where: string): Promise<string> {
+    const names = referencedSecrets(text)
+    if (names.length === 0) return text
+    const values = this.secretValueProvider ? await this.secretValueProvider(names) : {}
+    return resolveSecretRefs(text, values, where)
   }
 
   /** Never lets a broken globals file stop a button from running. */
@@ -1126,7 +1172,10 @@ export class SSHManager extends EventEmitter {
         // choice is made. What is not negotiable is the failure mode: an
         // unresolved name must never be sent as the literal password, so
         // `resolveProfileField` throws instead.
-        config.password = resolveProfileField('password', password, this.globalVariables())
+        config.password = await this.resolveSecrets(
+          resolveProfileField('password', password, this.globalVariables()),
+          'Password'
+        )
       }
     } else if (profile.authMethod === 'key') {
       // A managed key (stored in the encrypted vault) wins over a file path.
@@ -1146,7 +1195,7 @@ export class SSHManager extends EventEmitter {
         }
         const passphrase = await keytar.getPassword(VAULT_SERVICE, `${profile.id}:passphrase`)
         if (passphrase) {
-          config.passphrase = passphrase
+          config.passphrase = await this.resolveSecrets(passphrase, 'Key passphrase')
         }
       } else {
         throw new Error('Key authentication selected but no key was configured')
@@ -1571,12 +1620,12 @@ export class SSHManager extends EventEmitter {
     Object.assign(scope, variables)
 
     try {
-      await this.runMacroFrames(session, macro, scope, [], commands)
-      return { success: true, commands }
+      const exited = await this.runMacroFrames(session, macro, scope, [], commands)
+      return { success: true, commands, exited }
     } catch (error) {
       // A top-level `exit all` is a deliberate stop, not a failure.
       if (error instanceof ExitSignal) {
-        return { success: true, commands }
+        return { success: true, commands, exited: true }
       }
       return {
         success: false,
@@ -1610,7 +1659,7 @@ export class SSHManager extends EventEmitter {
     variables: Record<string, string>,
     stack: CallFrame[],
     commands: string[]
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (stack.length >= MAX_CALL_DEPTH) {
       throw new Error(`Macro call depth limit (${MAX_CALL_DEPTH}) exceeded at "${macro.name}"`)
     }
@@ -1640,12 +1689,13 @@ export class SSHManager extends EventEmitter {
         if (error instanceof ExitSignal) {
           // `exit` ends this macro; `exit all` keeps unwinding to the caller.
           if (error.all) throw error
-          return
+          return true
         }
         if (step.continueOnError) continue
-        throw error
+        throw nameFailingCallee(error, macro, index, nextStack.length)
       }
     }
+    return false
   }
 
   private async executeStep(
@@ -1658,7 +1708,10 @@ export class SSHManager extends EventEmitter {
     switch (step.type) {
       case 'send': {
         const base = interpolate(step.text || '', variables)
-        const text = step.appendEnter ? `${base}\n` : base
+        // `base` keeps any `{{secret:NAME}}` as written; only the bytes sent to
+        // the shell carry the value. The audit log records `base`.
+        const wire = await this.resolveSecrets(base, 'Button step')
+        const text = step.appendEnter ? `${wire}\n` : wire
         const repeat = Math.max(1, step.repeat ?? 1)
 
         for (let i = 0; i < repeat; i++) {
@@ -1981,6 +2034,17 @@ export class SSHManager extends EventEmitter {
         return
       }
 
+      case 'openHost':
+      case 'openGroup':
+      case 'broadcast':
+        // Session control is run by the window, between stretches of steps
+        // (src/shared/session-control.ts). Reaching one here means it was
+        // nested in a branch, a loop or a called button, where opening a tab
+        // or flipping broadcast mid-shell has no safe meaning.
+        throw new Error(
+          'Open host, Open host group and Broadcast steps only work at the top level of the button you press'
+        )
+
       default:
         return
     }
@@ -2076,7 +2140,13 @@ export class SSHManager extends EventEmitter {
         // tail is kept, so a match still works on the most recent output — but
         // a capture group can only see what survived the trim.
         if (buffer.length > 65536) buffer = buffer.slice(-32768)
-        const match = buffer.match(regex)
+        // Raw first, so a pattern written against escape codes still works;
+        // then the output with colour and terminal-mode codes removed. Prompts
+        // usually end in codes (colour reset, bracketed-paste `ESC[?2004h`), so
+        // without this a prompt pattern like `#\s*$` never matches and the
+        // step times out even though the prompt is on screen (Nathan,
+        // 2026-11-05, "Update and Reset Haproxy").
+        const match = buffer.match(regex) ?? stripAnsi(buffer).match(regex)
         if (match) finish(undefined, match)
       }
 

@@ -24,6 +24,8 @@ import SetVisibilityMenu from './SetVisibilityMenu'
 import CopyMacroDialog from './CopyMacroDialog'
 import { getMacroIcon, colorClasses } from '../lib/icons'
 import { describeTargets, macroTargets } from '../lib/macroTargets'
+import { runSessionControlButton } from '../lib/runButton'
+import { hasSessionControl, opensOwnHosts } from '@shared/session-control'
 import {
   loadHiddenSets,
   orderSets,
@@ -223,6 +225,16 @@ export default function MacroPanel() {
     })
 
   const execute = async (macro: Macro, variables: Record<string, string>) => {
+    // Open host / Open host group / Broadcast steps: the window runs the
+    // button in stretches and picks the targets as it goes.
+    if (hasSessionControl(macro)) {
+      setStatus(`Running ${macro.name}...`)
+      const outcome = await runSessionControlButton(macro, variables, setStatus)
+      setStatus(outcome.success ? `${macro.name} finished` : outcome.error ?? `${macro.name} failed`)
+      window.setTimeout(() => setStatus(null), 8000)
+      return
+    }
+
     const targets = macroTargets(sessions, activeSessionId, broadcastInput)
     if (targets.length === 0) return
 
@@ -257,7 +269,8 @@ export default function MacroPanel() {
 
   const handleRun = async (macro: Macro) => {
     const targets = macroTargets(sessions, activeSessionId, broadcastInput)
-    if (targets.length === 0) {
+    // A button that opens its own hosts needs no session up front.
+    if (targets.length === 0 && !opensOwnHosts(macro)) {
       setStatus('Connect a session first')
       window.setTimeout(() => setStatus(null), 3000)
       return
@@ -266,7 +279,11 @@ export default function MacroPanel() {
     // Broadcasting a script to every box at once deserves the count up front.
     if (
       macro.confirmBeforeRun &&
-      !window.confirm(`Run "${macro.name}" on ${describeTargets(targets)}?`)
+      !window.confirm(
+        targets.length > 0
+          ? `Run "${macro.name}" on ${describeTargets(targets)}?`
+          : `Run "${macro.name}"? It opens its own hosts.`
+      )
     ) {
       return
     }
@@ -414,7 +431,7 @@ export default function MacroPanel() {
         >
           {canRun
             ? `${broadcastInput ? 'Broadcasting to' : 'Target:'} ${describeTargets(targets)}`
-            : 'No connected session — buttons are disabled'}
+            : 'No connected session — only buttons that open a host can run'}
         </p>
       </div>
 
@@ -561,18 +578,20 @@ export default function MacroPanel() {
                     const Icon = getMacroIcon(macro.icon)
                     const colors = colorClasses(macro.color)
                     const fieldCount = resolveFields(macro).length
+                    // A button that opens its own hosts needs no session up front.
+                    const runnable = (canRun || opensOwnHosts(macro)) && !running
 
                     return (
                       <div key={macro.id} className="group relative">
                         <button
                           onClick={() => handleRun(macro)}
-                          disabled={!canRun || running}
+                          disabled={!runnable}
                           title={macro.description || macro.name}
                           className={clsx(
                             'w-full flex items-center gap-1.5 px-2 py-2 rounded text-xs text-white border text-left transition',
                             colors.chip,
                             colors.border,
-                            !canRun || running
+                            !runnable
                               ? 'opacity-40 cursor-not-allowed'
                               : 'hover:brightness-110'
                           )}

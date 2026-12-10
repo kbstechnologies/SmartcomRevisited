@@ -127,7 +127,28 @@ const BLOCKS: Record<MacroStepType, BlockMeta> = {
     accent: 'border-l-teal-500',
     chip: 'bg-teal-600',
   },
+  openHost: {
+    label: 'Open host',
+    hint: 'Open and connect a saved connection; later steps run on it',
+    accent: 'border-l-indigo-500',
+    chip: 'bg-indigo-600',
+  },
+  openGroup: {
+    label: 'Open host group',
+    hint: 'Open and connect every connection in a group',
+    accent: 'border-l-indigo-500',
+    chip: 'bg-indigo-600',
+  },
+  broadcast: {
+    label: 'Broadcast on/off',
+    hint: 'On: later steps run on every host this button opened',
+    accent: 'border-l-amber-500',
+    chip: 'bg-amber-600',
+  },
 }
+
+/** Session-control blocks: top level of a button only (see session-control.ts). */
+const TOP_LEVEL_ONLY: MacroStepType[] = ['openHost', 'openGroup', 'broadcast']
 
 const PALETTE: MacroStepType[] = [
   'send',
@@ -144,6 +165,9 @@ const PALETTE: MacroStepType[] = [
   'upload',
   'callMacro',
   'callSet',
+  'openHost',
+  'openGroup',
+  'broadcast',
   'exit',
 ]
 
@@ -180,6 +204,7 @@ export function makeStep(type: MacroStepType): MacroStep {
     listVariable: type === 'forEach' ? 'ITEMS' : undefined,
     itemVariable: type === 'forEach' ? 'ITEM' : undefined,
     listSeparator: 'lines' as const,
+    broadcastOn: true,
     thenSteps: [],
     elseSteps: [],
   }
@@ -275,6 +300,17 @@ function StepList({ steps, onChange, macros, macroSets, currentMacroId, depth }:
   const setOptions = useMemo(
     () => macroSets.map((set) => ({ value: set.id!, label: set.name })),
     [macroSets]
+  )
+
+  const profiles = useStore((state) => state.profiles)
+  const connectionGroups = useStore((state) => state.connectionGroups)
+  const hostOptions = useMemo(
+    () => profiles.filter((profile) => profile.id).map((profile) => ({ value: profile.id!, label: profile.name })),
+    [profiles]
+  )
+  const groupOptions = useMemo(
+    () => connectionGroups.filter((group) => group.id).map((group) => ({ value: group.id!, label: group.name })),
+    [connectionGroups]
   )
 
   const callableOptions = useMemo(() => {
@@ -850,7 +886,57 @@ function StepList({ steps, onChange, macros, macroSets, currentMacroId, depth }:
                 </>
               )}
 
-              {step.type !== 'exit' && (
+              {step.type === 'openHost' && (
+                <SearchableSelect
+                  value={step.targetProfileId}
+                  onChange={(targetProfileId) =>
+                    update(index, {
+                      targetProfileId,
+                      // Kept so the button still finds its host on another PC.
+                      targetName: profiles.find((profile) => profile.id === targetProfileId)?.name,
+                    })
+                  }
+                  options={hostOptions}
+                  placeholder="— choose a host —"
+                  countNoun="hosts"
+                  clearable
+                />
+              )}
+
+              {step.type === 'openGroup' && (
+                <SearchableSelect
+                  value={step.targetGroupId}
+                  onChange={(targetGroupId) =>
+                    update(index, {
+                      targetGroupId,
+                      targetName: connectionGroups.find((group) => group.id === targetGroupId)?.name,
+                    })
+                  }
+                  options={groupOptions}
+                  placeholder="— choose a host group —"
+                  countNoun="groups"
+                  clearable
+                />
+              )}
+
+              {step.type === 'broadcast' && (
+                <select
+                  value={step.broadcastOn === false ? 'off' : 'on'}
+                  onChange={(event) => update(index, { broadcastOn: event.target.value === 'on' })}
+                  className={inputClass}
+                >
+                  <option value="on">Turn broadcast on</option>
+                  <option value="off">Turn broadcast off</option>
+                </select>
+              )}
+
+              {TOP_LEVEL_ONLY.includes(step.type) && depth > 0 && (
+                <p className="text-xs text-red-400">
+                  Only works at the top level of a button. Move it out of this block.
+                </p>
+              )}
+
+              {step.type !== 'exit' && step.type !== 'broadcast' && (
                 <label className="flex items-center gap-1 text-xs text-gray-500">
                   <input
                     type="checkbox"
@@ -873,7 +959,7 @@ function StepList({ steps, onChange, macros, macroSets, currentMacroId, depth }:
       )}
 
       <div className="flex flex-wrap gap-1 pt-1">
-        {PALETTE.map((type) => (
+        {PALETTE.filter((type) => depth === 0 || !TOP_LEVEL_ONLY.includes(type)).map((type) => (
           <button
             key={type}
             type="button"

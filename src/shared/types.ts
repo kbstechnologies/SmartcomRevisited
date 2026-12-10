@@ -273,6 +273,19 @@ export const MACRO_STEP_TYPES = [
   'callMacro',
   /** Run every button in another set, in order. */
   'callSet',
+  /**
+   * Open and connect a saved connection, then make it the target of the steps
+   * that follow. Session control: only at the top level of a button, run by
+   * the window rather than inside one shell (see session-control.ts).
+   */
+  'openHost',
+  /** Open and connect every connection in a host group. Session control. */
+  'openGroup',
+  /**
+   * Turn broadcast on or off, so the steps after it run on every connected
+   * session or only the one in front. Session control.
+   */
+  'broadcast',
 ] as const
 
 export type MacroStepType = (typeof MACRO_STEP_TYPES)[number]
@@ -323,6 +336,18 @@ const MacroStepBase = z.object({
   targetMacroId: optionalText,
   /** `callSet`: id of the macro set whose macros run in order. */
   targetSetId: optionalText,
+  /** `openHost`: id of the saved connection to open. */
+  targetProfileId: optionalText,
+  /** `openGroup`: id of the host group whose connections all open. */
+  targetGroupId: optionalText,
+  /**
+   * `openHost` / `openGroup`: name of the target when the step was saved.
+   * Ids differ between machines, so an imported or synced button falls back to
+   * the name; if neither matches, the button stops with a clear error.
+   */
+  targetName: optionalText,
+  /** `broadcast`: true turns broadcast on, false turns it off. */
+  broadcastOn: z.boolean().default(true),
   /**
    * Values handed to the callee, keyed by the callee's field name. Values may
    * themselves reference the caller's variables, e.g. `{ HOST: '{{TARGET}}' }`.
@@ -729,6 +754,14 @@ export const MacroRunParamsSchema = z.object({
   sessionId: z.string(),
   /** Values for this macro's form fields, keyed by field name. */
   variables: z.record(z.string()).default({}),
+  /**
+   * Run only the top-level steps `fromStep` (inclusive) to `toStep`
+   * (exclusive). Used by buttons with session-control steps (`openHost`,
+   * `openGroup`, `broadcast`): the window runs those itself and sends each
+   * stretch of ordinary steps between them to the shells.
+   */
+  fromStep: z.number().int().min(0).optional(),
+  toStep: z.number().int().min(0).optional(),
 })
 
 export const LogFilterSchema = z.object({

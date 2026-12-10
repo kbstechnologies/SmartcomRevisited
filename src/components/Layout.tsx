@@ -15,10 +15,12 @@ import {
   MagnifyingGlassIcon,
   PencilSquareIcon,
   CloudIcon,
+  LockClosedIcon,
 } from '@heroicons/react/24/outline'
 import type { ComponentType, SVGProps } from 'react'
 import { useStore, type SidePanel } from '../store/useStore'
 import SessionWorkspace from './SessionWorkspace'
+import PasswordManager from './PasswordManager'
 import MacroPanel from './MacroPanel'
 import StatusBar from './StatusBar'
 import KeyManager from './KeyManager'
@@ -263,6 +265,13 @@ export default function Layout() {
                   <VariableIcon className="w-4 h-4" />
                 </button>
                 <button
+                  onClick={() => setActiveDialog('passwords')}
+                  title="Password manager — {{secret:NAME}} in connections and buttons"
+                  className="p-1 rounded hover:bg-gray-700 text-gray-400"
+                >
+                  <LockClosedIcon className="w-4 h-4" />
+                </button>
+                <button
                   onClick={() => setActiveDialog('logs')}
                   title="Audit log"
                   className="p-1 rounded hover:bg-gray-700 text-gray-400"
@@ -324,6 +333,7 @@ export default function Layout() {
       {activeDialog === 'keys' && <KeyManager onClose={() => setActiveDialog(null)} />}
       {activeDialog === 'scripts' && <ScriptLibrary onClose={() => setActiveDialog(null)} />}
       {activeDialog === 'globals' && <GlobalVariables onClose={() => setActiveDialog(null)} />}
+      {activeDialog === 'passwords' && <PasswordManager onClose={() => setActiveDialog(null)} />}
       {activeDialog === 'about' && <AboutDialog onClose={() => setActiveDialog(null)} />}
       {activeDialog === 'cloud' && <CloudAccountPanel onClose={() => setActiveDialog(null)} />}
       {showAssistantSettings && (
