@@ -224,7 +224,9 @@ export const FormFieldSchema = z.object({
   type: z
     .enum(['text', 'number', 'password', 'select', 'checkbox', 'textarea'])
     .default('text'),
-  defaultValue: z.string().default(''),
+  // null is "no default": exported and synced buttons carry it, and the
+  // strict string made their own export fail to import again.
+  defaultValue: z.string().nullish().transform((value) => value ?? ''),
   /** Choices for `select`. */
   options: z.array(z.string()).default([]),
   required: z.boolean().default(false),
@@ -361,7 +363,13 @@ const MacroStepBase = z.object({
    * Values handed to the callee, keyed by the callee's field name. Values may
    * themselves reference the caller's variables, e.g. `{ HOST: '{{TARGET}}' }`.
    */
-  args: z.record(z.string()).default({}),
+  // An empty list is read as an empty object. The cloud server is PHP, which
+  // stores `{}` and hands it back as `[]`, so every button that came down
+  // through sync had `args: []` and its own export would not import again.
+  args: z.preprocess(
+    (value) => (Array.isArray(value) && value.length === 0 ? {} : value),
+    z.record(z.string()).default({})
+  ),
   /** Keep going if this step fails instead of aborting the macro. */
   continueOnError: z.boolean().default(false),
 

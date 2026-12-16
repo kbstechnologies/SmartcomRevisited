@@ -779,8 +779,11 @@ export class DatabaseManager {
     groups: number
     profiles: number
     renamed: Array<{ from: string; to: string }>
+    /** New ids, in the bundle's order, so the caller can attach keychain data. */
+    profileIds: string[]
   } {
     const groupIdMap = new Map<string, string>()
+    const profileIds: string[] = []
     const renamed: Array<{ from: string; to: string }> = []
 
     const nameTaken = (table: string, name: string) =>
@@ -811,9 +814,11 @@ export class DatabaseManager {
       for (const profile of bundle.profiles) {
         const name = freeName('profiles', profile.name)
         claimed.add(name)
+        const newId = uuidv4()
+        profileIds.push(newId)
         this.saveProfile({
           ...profile,
-          id: uuidv4(),
+          id: newId,
           name,
           groupId: profile.groupId ? groupIdMap.get(profile.groupId) : undefined,
           // A startup macro from another machine will not exist here.
@@ -832,7 +837,7 @@ export class DatabaseManager {
       }
     })()
 
-    return { groups: bundle.groups.length, profiles: bundle.profiles.length, renamed }
+    return { groups: bundle.groups.length, profiles: bundle.profiles.length, renamed, profileIds }
   }
 
   // --- Connection groups -----------------------------------------------------

@@ -327,10 +327,31 @@ class SmartcomRevisitedApp {
         this.db.setSetting('cloudWorkspaceId' as never, '')
         this.db.setSetting('cloudWorkspaceName' as never, '')
       },
-      listLocalChanges: (limit) => this.db.listLocalChanges(limit),
+      // A connection's password lives in the keychain, not the row, so it
+      // never syncs. A password that is only a password-manager reference,
+      // {{secret:NAME}}, names an entry and holds no secret, so it travels as
+      // `passwordRef`; the entry itself syncs encrypted through the vault. A
+      // real password never leaves this computer.
+      listLocalChanges: async (limit) => {
+        const changes = this.db.listLocalChanges(limit)
+        for (const change of changes) {
+          if (change.type !== 'profile' || !change.payload) continue
+          const stored = await keytar.getPassword(VAULT_SERVICE, `${change.objectId}:password`)
+          if (singleSecretRef(stored)) change.payload = { ...change.payload, passwordRef: stored!.trim() }
+        }
+        return changes
+      },
       countLocalChanges: () => this.db.countLocalChanges(),
       markSynced: (entries) => this.db.markSynced(entries),
-      applyRemoteChange: (change) => this.db.applyRemoteChange(change),
+      applyRemoteChange: async (change) => {
+        this.db.applyRemoteChange(change)
+        const ref = change.type === 'profile' ? change.payload?.passwordRef : undefined
+        // Only a bare reference is written, so a payload cannot plant a real
+        // password; a missing one leaves whatever this computer already has.
+        if (typeof ref === 'string' && singleSecretRef(ref) && this.db.getProfile(change.objectId)) {
+          await keytar.setPassword(VAULT_SERVICE, `${change.objectId}:password`, ref.trim())
+        }
+      },
       getCursor: (workspaceId) => this.db.getSyncCursor(workspaceId),
       setCursor: (workspaceId, cursor) => this.db.setSyncCursor(workspaceId, cursor),
       getLastSyncAt: (workspaceId) => this.db.getLastSyncAt(workspaceId),
@@ -1014,7 +1035,23 @@ class SmartcomRevisitedApp {
               return { success: false, error: 'Export cancelled' }
             }
 
-            writeFileSync(result.filePath, JSON.stringify(bundle, null, 2), 'utf8')
+            // A password that is only a password-manager reference,
+            // {{secret:NAME}}, names an entry and holds no secret, so it
+            // travels with the connection. A real password never does.
+            const withRefs = await Promise.all(
+              bundle.profiles.map(async (profile) => {
+                const stored = profile.id
+                  ? await keytar.getPassword(VAULT_SERVICE, `${profile.id}:password`)
+                  : null
+                return singleSecretRef(stored) ? { ...profile, password: stored!.trim() } : profile
+              })
+            )
+
+            writeFileSync(
+              result.filePath,
+              JSON.stringify({ ...bundle, profiles: withRefs }, null, 2),
+              'utf8'
+            )
             return {
               success: true,
               data: {
@@ -1036,10 +1073,10 @@ class SmartcomRevisitedApp {
             }
 
             let bundle
+            let raw: { profiles?: Array<{ password?: unknown }> }
             try {
-              bundle = ConnectionBundleSchema.parse(
-                JSON.parse(readFileSync(result.filePaths[0], 'utf8'))
-              )
+              raw = JSON.parse(readFileSync(result.filePaths[0], 'utf8'))
+              bundle = ConnectionBundleSchema.parse(raw)
             } catch (parseError) {
               return {
                 success: false,
@@ -1049,8 +1086,23 @@ class SmartcomRevisitedApp {
               }
             }
 
-            const imported = this.db.importConnections(bundle)
-            return { success: true, data: { ...imported, filePath: result.filePaths[0] } }
+            const { profileIds, ...imported } = this.db.importConnections(bundle)
+
+            // Only a bare {{secret:NAME}} reference is accepted as a password
+            // (see profiles:export). Anything else in the field is ignored, so
+            // a hand-edited file cannot plant a real password in the keychain.
+            let passwordRefs = 0
+            for (const [index, id] of profileIds.entries()) {
+              const value = raw.profiles?.[index]?.password
+              if (typeof value !== 'string' || singleSecretRef(value) === null) continue
+              await keytar.setPassword(VAULT_SERVICE, `${id}:password`, value.trim())
+              passwordRefs++
+            }
+
+            return {
+              success: true,
+              data: { ...imported, passwordRefs, filePath: result.filePaths[0] },
+            }
           }
 
           // ---------------------------------------------------- connection groups
@@ -2015,16 +2067,6 @@ class SmartcomRevisitedApp {
           case 'passwords:sync':
             await this.syncPasswordsNow()
             return { success: true, data: await this.passwordCloudStatus() }
-
-          case 'passwords:profile-ref': {
-            // Answers only "which entry", so the connection form can show the
-            // pick. The stored text stays in this process.
-            const stored = await keytar.getPassword(
-              VAULT_SERVICE,
-              `${request.data.profileId}:password`
-            )
-            return { success: true, data: { name: singleSecretRef(stored) } }
-          }
 
           case 'passwords:profile-ref': {
             // Answers only "which entry", so the connection form can show the

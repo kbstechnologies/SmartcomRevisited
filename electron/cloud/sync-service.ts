@@ -68,12 +68,12 @@ export interface SyncServiceOptions {
    */
   forgetWorkspace: () => void
 
-  listLocalChanges: (limit?: number) => SyncChange[]
+  listLocalChanges: (limit?: number) => SyncChange[] | Promise<SyncChange[]>
   countLocalChanges: () => number
   markSynced: (
     entries: Array<{ type: SyncChange['type']; objectId: string; revision: number }>
   ) => void
-  applyRemoteChange: (change: SyncChange) => void
+  applyRemoteChange: (change: SyncChange) => void | Promise<void>
   getCursor: (workspaceId: string) => number
   setCursor: (workspaceId: string, cursor: number) => void
   getLastSyncAt: (workspaceId: string) => string | null
@@ -200,7 +200,7 @@ export class SyncService extends EventEmitter {
     // objects, and one enormous request is a request that times out halfway and
     // has to start again.
     for (;;) {
-      const changes = this.options.listLocalChanges(BATCH)
+      const changes = await this.options.listLocalChanges(BATCH)
       if (changes.length === 0) return
 
       const result = await this.options.post<
@@ -269,7 +269,7 @@ export class SyncService extends EventEmitter {
 
       for (const change of response.changes) {
         try {
-          this.options.applyRemoteChange(change)
+          await this.options.applyRemoteChange(change)
           applied++
         } catch (error) {
           // One malformed object must not stop the rest of the batch, and must

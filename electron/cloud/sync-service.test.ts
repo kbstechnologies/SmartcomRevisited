@@ -87,7 +87,9 @@ describe('SyncService', () => {
           dirty = dirty.filter((d) => d.objectId !== entry.objectId)
         }
       },
-      applyRemoteChange: (c) => applied.push(c),
+      applyRemoteChange: (c) => {
+        applied.push(c)
+      },
       getCursor: (id) => cursors.get(id) ?? 0,
       setCursor: (id, cursor) => cursors.set(id, cursor),
       getLastSyncAt: () => null,
