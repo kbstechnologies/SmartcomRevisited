@@ -123,6 +123,12 @@ export default function Layout() {
   const setActiveDialog = useStore((state) => state.setActiveDialog)
   const isDetached = useStore((state) => state.isDetachedWindow)
   const theme = useStore((state) => state.theme)
+  // Fixed for the window's life: set by the URL it was opened with.
+  const [popoutSetIds] = useState<string[] | undefined>(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('mode') !== 'buttons') return undefined
+    return (params.get('sets') ?? '').split(',').filter(Boolean)
+  })
 
   /**
    * The cloud button appears only once somebody has turned the account on.
@@ -150,6 +156,18 @@ export default function Layout() {
   useEffect(() => {
     if (tldrRequest || assistantPrefill) setPanelCollapsed(false)
   }, [tldrRequest, assistantPrefill])
+
+  // A popped-out button window: the button panel and nothing else. Its
+  // buttons act on the active session, wherever that pane is.
+  if (popoutSetIds !== undefined) {
+    return (
+      <div className={clsx('h-screen flex flex-col bg-gray-800', theme)}>
+        <div className="flex-1 min-h-0">
+          <MacroPanel windowSetIds={popoutSetIds} />
+        </div>
+      </div>
+    )
+  }
 
   // A detached window shows terminals only — buttons and dialogs stay in the
   // main window so there is exactly one place that owns them.

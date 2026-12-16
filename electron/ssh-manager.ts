@@ -44,6 +44,7 @@ import {
   uniqueLocalPath,
 } from './file-transfer'
 import { checkLocalShell, localShellEnv } from './local-shells'
+import { LocalRunner, splitArgs } from './local-run'
 
 // Simple UUID v4 generator
 const uuidv4 = (): string => {
@@ -376,6 +377,13 @@ export class SSHManager extends EventEmitter {
     this.scriptProvider = provider
   }
 
+  /** Starts programs for `runLocal` steps and remembers what was approved. */
+  private localRunner: LocalRunner | null = null
+
+  setLocalRunner(runner: LocalRunner) {
+    this.localRunner = runner
+  }
+
   /**
    * Where transfers may read and write. Injected rather than read here so the
    * engine never touches the settings store, and so a change to the setting is
@@ -676,13 +684,59 @@ export class SSHManager extends EventEmitter {
     }
   }
 
+  /**
+   * Creates folders on the host, parents first, leaving any that already exist.
+   *
+   * One channel for the lot: an upload of a deep tree is hundreds of these,
+   * and opening a channel each would be most of the time spent.
+   */
+  async makeRemoteDirectories(sessionId: string, directories: string[]): Promise<void> {
+    const session = this.sessions.get(sessionId)
+    if (!session) throw new Error('Session not found')
+    if (directories.length === 0) return
+
+    const sftp = await this.openSftp(session)
+
+    try {
+      for (const directory of directories) {
+        await new Promise<void>((resolve, reject) => {
+          sftp.mkdir(directory, (mkdirError: Error | undefined) => {
+            if (!mkdirError) return resolve()
+            // Already there is fine; anything else is not, but the error from
+            // mkdir is a bare "Failure" on most servers, so stat to tell.
+            sftp.stat(directory, (statError: Error | undefined, stats: any) =>
+              !statError && stats?.isDirectory?.()
+                ? resolve()
+                : reject(
+                    new Error(
+                      `Could not create ${directory}: ${mkdirError.message}. ` +
+                        'Check the account can write there.'
+                    )
+                  )
+            )
+          })
+        })
+      }
+    } finally {
+      sftp.end()
+    }
+  }
+
   /** Sends a local file to the host. */
   async uploadFile(
     sessionId: string,
     localPath: string,
     remotePath: string,
-    onProgress?: (transferred: number, total: number) => void
+    onProgress?: (transferred: number, total: number) => void,
+    options: {
+      /** As for `downloadFile`: false for a transfer the operator queued. */
+      honourMacroCancel?: boolean
+      /** Asked on every chunk. Returning true aborts the transfer. */
+      shouldCancel?: () => boolean
+    } = {}
   ): Promise<{ bytes: number }> {
+    const { honourMacroCancel = true, shouldCancel } = options
+
     const session = this.sessions.get(sessionId)
     if (!session) throw new Error('Session not found')
 
@@ -698,8 +752,12 @@ export class SSHManager extends EventEmitter {
           remotePath,
           {
             step: (transferred: number) => {
-              if (this.cancelledRuns.has(sessionId)) {
+              if (honourMacroCancel && this.cancelledRuns.has(sessionId)) {
                 reject(new Error('Macro cancelled'))
+                return
+              }
+              if (shouldCancel?.()) {
+                reject(new Error('Cancelled'))
                 return
               }
               onProgress?.(transferred, total)
@@ -2079,6 +2137,54 @@ export class SSHManager extends EventEmitter {
         // told, so a detached pane's tab changes too.
         session.title = normalizeSessionTitle(interpolate(step.title || '', variables))
         this.emit('session-title-changed', session.id, session.title ?? null)
+        return
+      }
+
+      case 'runLocal': {
+        if (step.delayMs) await this.sleep(step.delayMs)
+        const runner = this.localRunner
+        if (!runner) throw new Error('Running local programs is not available')
+
+        const program = (step.localProgram ?? '').trim()
+        const argTemplate = (step.localArgs ?? '').trim()
+        if (!program) throw new Error('Run local program: no program is set')
+
+        // Approval is for the command as written, so a button that arrived
+        // through sync or a shared set never runs a program unasked here.
+        if (!runner.isApproved(program, argTemplate)) {
+          const requestId = uuidv4()
+          const allowed = await new Promise<boolean>((resolve) => {
+            this.pendingConfirms.set(requestId, { sessionId: session.id, settle: resolve })
+            this.emit('macro-confirm-request', session.id, {
+              requestId,
+              title: 'Run a program on this computer?',
+              message:
+                `This button wants to run:\n\n${program}${argTemplate ? ` ${argTemplate}` : ''}\n\n` +
+                'Allow it only if you trust this button. You will not be asked again on this ' +
+                'computer unless the command changes.',
+              confirmLabel: 'Allow and run',
+              cancelLabel: "Don't run",
+              destructive: true,
+            })
+          })
+          if (!allowed) throw new Error(`Not allowed to run ${program} on this computer`)
+          runner.approve(program, argTemplate)
+        }
+
+        // Split before filling in, so a variable's value is always one
+        // argument and can never add another.
+        const args = splitArgs(argTemplate).map((arg) => interpolate(arg, variables))
+        const timeoutMs = step.timeoutMs && step.timeoutMs > 0 ? step.timeoutMs : 60000
+        const result = await runner.run(interpolate(program, variables), args, {
+          wait: step.waitForExit !== false,
+          timeoutMs,
+        })
+        if (result.timedOut) {
+          throw new Error(`${program} was still running after ${Math.round(timeoutMs / 1000)}s and was stopped`)
+        }
+        if (result.exitCode !== null && result.exitCode !== 0) {
+          throw new Error(`${program} exited with code ${result.exitCode}`)
+        }
         return
       }
 

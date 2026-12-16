@@ -50,12 +50,14 @@ import { decideTldrRun } from '../src/shared/tldr-run'
 import { isTldrPlatform } from '../src/shared/tldr'
 import { CloudService } from './cloud/cloud-service'
 import { SyncService } from './cloud/sync-service'
+import { LocalRunner } from './local-run'
+import { planUpload } from './sftp/local-tree'
 import { VaultService } from './cloud/vault-service'
 import { syncPasswords, type PasswordSyncResult } from './cloud/password-sync'
 import { SftpService } from './sftp/sftp-service'
 import { PasswordStore } from './password-store'
 import { randomUUID } from 'crypto'
-import type { SftpQueueState } from '../src/shared/sftp'
+import { formatSftpBytes, type SftpQueueState } from '../src/shared/sftp'
 import {
   QUICK_ID_PREFIX,
   QuickConnectSchema,
@@ -158,6 +160,11 @@ class SmartcomRevisitedApp {
     const logDirectory = settings.sessionLogDir || join(app.getPath('userData'), 'session-logs')
 
     this.sshManager = new SSHManager(logDirectory)
+    // Approvals for "Run local program" steps belong to this computer only:
+    // a file in userData, never the database (which syncs) or an export.
+    this.sshManager.setLocalRunner(
+      new LocalRunner(join(app.getPath('userData'), 'local-program-approvals.json'))
+    )
     this.sshManager.configureLogging({
       directory: logDirectory,
       format: settings.sessionLogFormat ?? 'plain',
@@ -260,6 +267,11 @@ class SmartcomRevisitedApp {
         this.sshManager.downloadFile(sessionId, remotePath, localPath, onProgress, {
           // The operator queued this, so a macro cancelled earlier on the same
           // session must not take it down with it.
+          honourMacroCancel: false,
+          shouldCancel,
+        }),
+      upload: (sessionId, localPath, remotePath, onProgress, shouldCancel) =>
+        this.sshManager.uploadFile(sessionId, localPath, remotePath, onProgress, {
           honourMacroCancel: false,
           shouldCancel,
         }),
@@ -1473,6 +1485,90 @@ class SmartcomRevisitedApp {
             return { success: true, data: { queued: ids.length, directory: chosen.filePaths[0] } }
           }
 
+          case 'sftp:upload': {
+            const { sessionId, remoteDirectory, pick, paths } = request.data
+            const session = this.sshManager.getSession(sessionId)
+
+            if (!session) return { success: false, error: 'Session not found' }
+
+            let chosen = paths ?? []
+
+            if (pick) {
+              const picked = await dialog.showOpenDialog(this.mainWindow!, {
+                title: `Upload to ${remoteDirectory} on ${session.profile.name}`,
+                properties:
+                  pick === 'folder'
+                    ? ['openDirectory', 'multiSelections']
+                    : ['openFile', 'multiSelections'],
+                buttonLabel: 'Upload',
+              })
+              if (picked.canceled) return { success: false, error: 'Upload cancelled' }
+              chosen = picked.filePaths
+            }
+
+            if (chosen.length === 0) return { success: false, error: 'Upload cancelled' }
+
+            try {
+              const plan = await planUpload(chosen, remoteDirectory)
+
+              if (plan.files.length === 0 && plan.directories.length === 0) {
+                return { success: false, error: 'There was nothing to upload.' }
+              }
+
+              const what = [
+                `${plan.files.length} file${plan.files.length === 1 ? '' : 's'} (${formatSftpBytes(plan.bytes)})`,
+                plan.directories.length > 0
+                  ? `${plan.directories.length} folder${plan.directories.length === 1 ? '' : 's'}`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' in ')
+
+              // Writing to a device is the one thing this explorer did not do
+              // before, so it is asked once, with everything on the table.
+              const answer = await dialog.showMessageBox(this.mainWindow!, {
+                type: 'question',
+                title: 'Upload',
+                message: `Upload ${what} to ${remoteDirectory} on ${session.profile.name}?`,
+                detail:
+                  'Files with the same name there are replaced.' +
+                  (plan.skipped.length > 0
+                    ? ` ${plan.skipped.length} link${plan.skipped.length === 1 ? ' is' : 's are'} skipped.`
+                    : ''),
+                buttons: ['Upload', 'Cancel'],
+                defaultId: 0,
+                cancelId: 1,
+              })
+
+              if (answer.response !== 0) return { success: false, error: 'Upload cancelled' }
+
+              await this.sshManager.makeRemoteDirectories(sessionId, plan.directories)
+              const ids = this.sftp.enqueueUploads(sessionId, plan.files)
+
+              this.logAudit({
+                userMachine: this.userMachine,
+                sessionId,
+                profileId: session.profile.id!,
+                macroName: 'File upload',
+                commands: [
+                  ...plan.directories.map((directory) => `sftp mkdir ${directory}`),
+                  ...plan.files.map((file) => `sftp put ${file.remotePath}`),
+                ],
+                result: 'success',
+              })
+
+              return {
+                success: true,
+                data: { queued: ids.length, directories: plan.directories.length },
+              }
+            } catch (error) {
+              return {
+                success: false,
+                error: error instanceof Error ? error.message : String(error),
+              }
+            }
+          }
+
           case 'sftp:queue':
             return { success: true, data: this.sftp.getQueue() }
 
@@ -2439,6 +2535,14 @@ class SmartcomRevisitedApp {
               success: true,
               data: { reattached: this.windows.reattach(request.data.windowId) },
             }
+
+          case 'windows:popout-buttons': {
+            const windowId = await this.windows.popOutButtons(request.data.setIds)
+            return { success: true, data: { windowId } }
+          }
+
+          case 'windows:active-session':
+            return { success: true, data: { activeSessionId: this.windows.getActiveSessionId() } }
 
           case 'windows:set-active-session':
             this.windows.setActiveSession(request.data.sessionId)

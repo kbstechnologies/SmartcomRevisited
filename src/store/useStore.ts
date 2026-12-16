@@ -369,6 +369,12 @@ interface AppStore {
     sessionId: string,
     files: Array<{ remotePath: string; name: string; size: number }>
   ) => Promise<{ queued: number; directory: string }>
+  /** Picks or takes local files and folders, confirms, then queues. Throws if cancelled. */
+  sftpUpload: (
+    sessionId: string,
+    remoteDirectory: string,
+    source: { pick: 'files' | 'folder' } | { paths: string[] }
+  ) => Promise<{ queued: number; directories: number }>
   sftpCancel: (transferId: string) => Promise<void>
   sftpCancelAll: () => Promise<void>
   sftpClearFinished: () => Promise<void>
@@ -828,6 +834,13 @@ const useStore = create<AppStore>((set, get) => ({
 
   sftpEnqueue: async (sessionId, files) =>
     invoke<{ queued: number; directory: string }>('sftp:enqueue', { sessionId, files }),
+
+  sftpUpload: async (sessionId, remoteDirectory, source) =>
+    invoke<{ queued: number; directories: number }>('sftp:upload', {
+      sessionId,
+      remoteDirectory,
+      ...source,
+    }),
 
   sftpCancel: async (transferId) => {
     set({ sftpQueue: await invoke<SftpQueueState>('sftp:cancel', { transferId }) })

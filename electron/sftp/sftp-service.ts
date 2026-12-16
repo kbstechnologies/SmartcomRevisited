@@ -34,6 +34,17 @@ export interface SftpServiceOptions {
     onProgress: (transferred: number, total: number) => void,
     shouldCancel: () => boolean
   ) => Promise<{ bytes: number }>
+  /**
+   * Sends one file. Injected for the same reason. The remote folder already
+   * exists when this is called — the caller creates the tree up front.
+   */
+  upload?: (
+    sessionId: string,
+    localPath: string,
+    remotePath: string,
+    onProgress: (transferred: number, total: number) => void,
+    shouldCancel: () => boolean
+  ) => Promise<{ bytes: number }>
   /** Host label for a session, for a queue read in another window. */
   profileName: (sessionId: string) => string
   log?: (event: string, detail?: Record<string, unknown>) => void
@@ -70,7 +81,7 @@ export class SftpService extends EventEmitter {
   }
 
   closePane(sessionId: string): string[] {
-    const next = this.panes.filter((id) => id !== sessionId)
+    const next = this.panes.filter(id => id !== sessionId)
 
     if (next.length !== this.panes.length) {
       this.panes = next
@@ -152,13 +163,53 @@ export class SftpService extends EventEmitter {
   }
 
   /**
+   * Adds uploads to the queue, behind whatever the session is already doing.
+   *
+   * Paths arrive exact on both sides: the local file was found by walking what
+   * the operator picked, and the remote path is where they were looking when
+   * they picked it. Same-named files on the host are replaced, as `scp` does.
+   */
+  enqueueUploads(
+    sessionId: string,
+    files: Array<{ localPath: string; remotePath: string; size: number }>
+  ): string[] {
+    if (!this.options.upload) throw new Error('Uploading is not available.')
+
+    const profileName = this.options.profileName(sessionId)
+    const ids: string[] = []
+
+    for (const file of files) {
+      const transfer: SftpTransfer = {
+        id: randomUUID(),
+        direction: 'upload',
+        sessionId,
+        profileName,
+        remotePath: file.remotePath,
+        localPath: file.localPath,
+        size: file.size,
+        transferred: 0,
+        status: 'queued',
+        queuedAt: new Date().toISOString(),
+      }
+
+      this.transfers.push(transfer)
+      ids.push(transfer.id)
+    }
+
+    this.announce()
+    void this.pump(sessionId)
+
+    return ids
+  }
+
+  /**
    * Stops a transfer, whether it has started or not.
    *
    * A queued item becomes `cancelled` immediately; an active one is flagged and
    * stops at its next chunk, because `fastGet` gives no other way in.
    */
   cancel(transferId: string): void {
-    const transfer = this.transfers.find((item) => item.id === transferId)
+    const transfer = this.transfers.find(item => item.id === transferId)
     if (!transfer) return
 
     if (transfer.status === 'queued') {
@@ -191,14 +242,14 @@ export class SftpService extends EventEmitter {
    */
   clearFinished(): void {
     this.transfers = this.transfers.filter(
-      (transfer) => transfer.status === 'queued' || transfer.status === 'active'
+      transfer => transfer.status === 'queued' || transfer.status === 'active'
     )
     this.announce()
   }
 
   /** Puts a failed or cancelled transfer back at the end of the queue. */
   retry(transferId: string): void {
-    const transfer = this.transfers.find((item) => item.id === transferId)
+    const transfer = this.transfers.find(item => item.id === transferId)
     if (!transfer || transfer.status === 'queued' || transfer.status === 'active') return
 
     transfer.status = 'queued'
@@ -206,11 +257,14 @@ export class SftpService extends EventEmitter {
     transfer.error = undefined
     transfer.finishedAt = undefined
     // A new name, in case the earlier attempt left a partial file behind or the
-    // destination has since been taken by something else.
-    transfer.localPath = uniqueLocalPath(
-      directoryOf(transfer.localPath),
-      fileNameOf(transfer.localPath)
-    )
+    // destination has since been taken by something else. An upload keeps its
+    // paths: the local file is the source, and the remote one is replaced.
+    if (transfer.direction !== 'upload') {
+      transfer.localPath = uniqueLocalPath(
+        directoryOf(transfer.localPath),
+        fileNameOf(transfer.localPath)
+      )
+    }
 
     this.announce()
     void this.pump(transfer.sessionId)
@@ -226,7 +280,7 @@ export class SftpService extends EventEmitter {
     if (this.running.has(sessionId)) return
 
     const next = this.transfers.find(
-      (transfer) => transfer.sessionId === sessionId && transfer.status === 'queued'
+      transfer => transfer.sessionId === sessionId && transfer.status === 'queued'
     )
 
     if (!next) return
@@ -238,26 +292,40 @@ export class SftpService extends EventEmitter {
     let lastReport = 0
 
     try {
-      await this.options.download(
-        sessionId,
-        next.remotePath,
-        next.localPath,
-        (transferred, total) => {
-          next.transferred = transferred
-          // The host's stat can be wrong or absent on some devices; whatever
-          // has actually arrived is a better denominator than a zero.
-          if (total > next.size) next.size = total
+      const onProgress = (transferred: number, total: number) => {
+        next.transferred = transferred
+        // The host's stat can be wrong or absent on some devices; whatever
+        // has actually arrived is a better denominator than a zero.
+        if (total > next.size) next.size = total
 
-          // Throttled: `fastGet` reports every chunk, which for a large file is
-          // thousands of IPC messages competing with the terminal for the same
-          // thread. The final one always goes, below.
-          const now = Date.now()
-          if (now - lastReport < 150) return
-          lastReport = now
-          this.announce()
-        },
-        () => this.cancelling.has(next.id)
-      )
+        // Throttled: `fastGet` reports every chunk, which for a large file is
+        // thousands of IPC messages competing with the terminal for the same
+        // thread. The final one always goes, below.
+        const now = Date.now()
+        if (now - lastReport < 150) return
+        lastReport = now
+        this.announce()
+      }
+      const shouldCancel = () => this.cancelling.has(next.id)
+
+      if (next.direction === 'upload') {
+        if (!this.options.upload) throw new Error('Uploading is not available.')
+        await this.options.upload(
+          sessionId,
+          next.localPath,
+          next.remotePath,
+          onProgress,
+          shouldCancel
+        )
+      } else {
+        await this.options.download(
+          sessionId,
+          next.remotePath,
+          next.localPath,
+          onProgress,
+          shouldCancel
+        )
+      }
 
       next.status = 'done'
       next.transferred = next.size
@@ -339,7 +407,7 @@ function sanitiseFileName(name: string): string {
   // ordinary name off a switch, and rewriting it would make the saved file
   // hard to match against what is on the device.
   const cleaned = Array.from(base)
-    .filter((character) => !RESERVED_NAME_CHARS.has(character) && character >= ' ')
+    .filter(character => !RESERVED_NAME_CHARS.has(character) && character >= ' ')
     .join('')
     .replace(/^\.+$/, '')
 

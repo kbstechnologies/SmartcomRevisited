@@ -162,12 +162,46 @@ export function resolveVisibleSets({
 }
 
 /**
- * Favourites first, then everything else in its existing order.
+ * Pinned sets first, in the order they were pinned; then Favourites; then
+ * everything else in its existing order.
  *
  * A set that is always on screen is only useful if it is somewhere predictable,
  * and the top of the panel is where the eye starts.
  */
-export function orderSets<T extends { id?: string }>(sets: T[]): T[] {
-  const favourites = sets.filter((set) => set.id === FAVOURITES_SET_ID)
-  return favourites.length ? [...favourites, ...sets.filter((set) => set.id !== FAVOURITES_SET_ID)] : sets
+export function orderSets<T extends { id?: string }>(sets: T[], pinned: string[] = []): T[] {
+  const pinnedSets = pinned
+    .map((id) => sets.find((set) => set.id === id))
+    .filter((set): set is T => set !== undefined)
+  const favourites = sets.filter((set) => set.id === FAVOURITES_SET_ID && !pinned.includes(set.id))
+  if (pinnedSets.length === 0 && favourites.length === 0) return sets
+
+  const front = new Set([...pinnedSets, ...favourites])
+  return [...pinnedSets, ...favourites, ...sets.filter((set) => !front.has(set))]
 }
+
+// --- Pinned sets -------------------------------------------------------------
+//
+// A pinned set stays at the top of the panel, always open, whatever the
+// connection in front or the hidden list says. Like hiding, it is a view
+// preference of this computer, so it lives in localStorage and never syncs.
+
+export const PINNED_SETS_KEY = 'smartcom.pinnedMacroSets'
+
+export function loadPinnedSets(existingIds: string[]): string[] {
+  try {
+    return parseHiddenSets(localStorage.getItem(PINNED_SETS_KEY), existingIds)
+  } catch {
+    return []
+  }
+}
+
+export function savePinnedSets(pinned: string[]): void {
+  try {
+    localStorage.setItem(PINNED_SETS_KEY, JSON.stringify([...new Set(pinned)]))
+  } catch {
+    /* not being able to remember the preference is not worth an error */
+  }
+}
+
+/** Pins or unpins one set; a newly pinned set goes to the bottom of the pins. */
+export const togglePinnedSet = toggleHiddenSet

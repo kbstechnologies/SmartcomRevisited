@@ -253,4 +253,19 @@ describe('orderSets', () => {
     const sets = [{ id: 'cisco' }, { id: 'linux' }]
     expect(orderSets(sets)).toBe(sets)
   })
+
+  it('puts pinned sets above favourites, in the order they were pinned', () => {
+    const sets = [{ id: 'cisco' }, { id: FAVOURITES_SET_ID }, { id: 'linux' }, { id: 'aruba' }]
+    expect(orderSets(sets, ['linux', 'cisco']).map((set) => set.id)).toEqual([
+      'linux',
+      'cisco',
+      FAVOURITES_SET_ID,
+      'aruba',
+    ])
+  })
+
+  it('ignores a pin for a set that is not in the list', () => {
+    const sets = [{ id: 'cisco' }, { id: 'linux' }]
+    expect(orderSets(sets, ['gone', 'linux']).map((set) => set.id)).toEqual(['linux', 'cisco'])
+  })
 })

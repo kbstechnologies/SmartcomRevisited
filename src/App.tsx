@@ -66,6 +66,17 @@ function App() {
     if (params.get('mode') === 'detached') {
       useStore.getState().setDetachedWindow(true)
     }
+    // A popped-out button window is not the main window either, and it needs
+    // to know which session its buttons act on before anyone changes focus.
+    if (params.get('mode') === 'buttons') {
+      useStore.getState().setDetachedWindow(true)
+      void window.electronAPI
+        .invoke<{ activeSessionId: string | null }>('windows:active-session')
+        .then((response) => {
+          if (response.success) useStore.setState({ activeSessionId: response.data?.activeSessionId ?? null })
+        })
+        .catch(() => {})
+    }
   }, [])
 
   // Terminal output is buffered from the very first paint so nothing that

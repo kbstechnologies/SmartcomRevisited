@@ -14,8 +14,10 @@ import {
   ArrowDownTrayIcon,
   StarIcon,
   DocumentDuplicateIcon,
+  MapPinIcon,
+  ArrowTopRightOnSquareIcon,
 } from '@heroicons/react/24/outline'
-import { StarIcon as StarSolidIcon } from '@heroicons/react/24/solid'
+import { StarIcon as StarSolidIcon, MapPinIcon as MapPinSolidIcon } from '@heroicons/react/24/solid'
 import { useStore } from '../store/useStore'
 import MacroForm from './MacroForm'
 import MacroSetForm from './MacroSetForm'
@@ -28,7 +30,10 @@ import { runSessionControlButton } from '../lib/runButton'
 import { hasSessionControl, opensOwnHosts } from '@shared/session-control'
 import {
   loadHiddenSets,
+  loadPinnedSets,
   orderSets,
+  savePinnedSets,
+  togglePinnedSet,
   resolveVisibleSets,
   saveHiddenSets,
   sharedTags,
@@ -43,7 +48,13 @@ import {
   type MacroSet,
 } from '@shared/types'
 
-export default function MacroPanel() {
+/**
+ * `windowSetIds` is set only in a popped-out button window: an empty list
+ * means every set, otherwise just those sets, shown regardless of the hidden
+ * list and the connection's assignment (the window was opened for them).
+ */
+export default function MacroPanel({ windowSetIds }: { windowSetIds?: string[] } = {}) {
+  const isPopout = windowSetIds !== undefined
   const macros = useStore((state) => state.macros)
   const macroSets = useStore((state) => state.macroSets)
   const activeSessionId = useStore((state) => state.activeSessionId)
@@ -109,6 +120,31 @@ export default function MacroPanel() {
   useEffect(() => {
     setHiddenSets(loadHiddenSets(macroSets.map((set) => set.id!).filter(Boolean)))
   }, [macroSets])
+
+  const [pinnedSets, setPinnedSets] = useState<string[]>([])
+  useEffect(() => {
+    setPinnedSets(loadPinnedSets(macroSets.map((set) => set.id!).filter(Boolean)))
+  }, [macroSets])
+  // Another window (a pop-out, or the main one) may pin or unpin.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key.endsWith('pinnedMacroSets')) {
+        setPinnedSets(loadPinnedSets(macroSets.map((set) => set.id!).filter(Boolean)))
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [macroSets])
+
+  const togglePin = (setId: string) => {
+    const next = togglePinnedSet(pinnedSets, setId)
+    setPinnedSets(next)
+    savePinnedSets(next)
+  }
+
+  const popOut = (setIds: string[]) => {
+    void window.electronAPI.invoke('windows:popout-buttons', { setIds })
+  }
 
   const updateHidden = (next: string[]) => {
     setHiddenSets(next)
@@ -186,9 +222,24 @@ export default function MacroPanel() {
   /** Sets on screen because of a tag rather than because they were named. */
   const tagMatched = useMemo(() => new Set(matchedByTag), [matchedByTag])
 
-  const visibleIds = useMemo(() => new Set(visible), [visible])
-  const shown = orderSets(grouped.filter(({ set }) => visibleIds.has(set.id!)).map((entry) => entry.set))
+  // Pinned sets are always on screen; a pop-out shows exactly what it was
+  // opened for.
+  const visibleIds = useMemo(() => {
+    if (isPopout && windowSetIds!.length > 0) return new Set(windowSetIds)
+    if (isPopout) return new Set(macroSets.map((set) => set.id!))
+    return new Set([...visible, ...pinnedSets])
+  }, [visible, pinnedSets, isPopout, windowSetIds, macroSets])
+  const shown = orderSets(
+    grouped.filter(({ set }) => visibleIds.has(set.id!)).map((entry) => entry.set),
+    pinnedSets
+  )
     .map((set) => grouped.find((entry) => entry.set.id === set.id)!)
+
+  // While searching, a set with no matching button is just noise between the
+  // ones that have them, so it drops out (pinned sets too) until the search
+  // is cleared.
+  const searching = search.trim() !== ''
+  const listed = searching ? shown.filter(({ items }) => items.length > 0) : shown
 
   /**
    * Ids of buttons that already have a copy in Favourites, so the star can show
@@ -421,6 +472,17 @@ export default function MacroPanel() {
             <ArrowUpTrayIcon className="w-3.5 h-3.5" />
             Export all
           </button>
+          {!isPopout && (
+            <button
+              onClick={() => popOut([])}
+              disabled={macroSets.length === 0}
+              title="Open all button sets in their own window, to put on another monitor"
+              className="flex items-center justify-center gap-1 px-2 py-1 text-xs rounded border border-gray-600 text-gray-300 hover:bg-gray-700 disabled:opacity-40"
+            >
+              <ArrowTopRightOnSquareIcon className="w-3.5 h-3.5" />
+              Pop out
+            </button>
+          )}
         </div>
 
         <p
@@ -511,17 +573,27 @@ export default function MacroPanel() {
           </div>
         )}
 
-        {shown.map(({ set, items }) => {
-          const isCollapsed = collapsed.has(set.id!)
+        {searching && shown.length > 0 && listed.length === 0 && (
+          <p className="text-xs text-gray-500 text-center py-6">
+            No buttons match “{search.trim()}”.
+          </p>
+        )}
+
+        {listed.map(({ set, items }) => {
+          const isPinned = pinnedSets.includes(set.id!)
+          // A pinned set is always open: that is what pinning is for.
+          const isCollapsed = !isPinned && collapsed.has(set.id!)
 
           return (
             <div key={set.id}>
               <div className="flex items-center gap-1 mb-1.5">
                 <button
-                  onClick={() => toggleSet(set.id!)}
+                  onClick={() => !isPinned && toggleSet(set.id!)}
                   className="flex items-center gap-1 flex-1 min-w-0 text-left text-xs font-medium text-gray-300 hover:text-white"
                 >
-                  {isCollapsed ? (
+                  {isPinned ? (
+                    <MapPinSolidIcon className="w-3.5 h-3.5 shrink-0 text-blue-400" />
+                  ) : isCollapsed ? (
                     <ChevronRightIcon className="w-3.5 h-3.5 shrink-0" />
                   ) : (
                     <ChevronDownIcon className="w-3.5 h-3.5 shrink-0" />
@@ -542,6 +614,25 @@ export default function MacroPanel() {
                     </span>
                   )}
                 </button>
+                <button
+                  onClick={() => togglePin(set.id!)}
+                  title={isPinned ? 'Unpin this set' : 'Pin this set to the top, always open'}
+                  className={clsx(
+                    'p-0.5 rounded hover:bg-gray-700',
+                    isPinned ? 'text-blue-400 hover:text-blue-300' : 'text-gray-500 hover:text-gray-200'
+                  )}
+                >
+                  <MapPinIcon className="w-3.5 h-3.5" />
+                </button>
+                {!isPopout && (
+                  <button
+                    onClick={() => popOut([set.id!])}
+                    title="Open this set in its own window, to put on another monitor"
+                    className="p-0.5 rounded text-gray-500 hover:text-gray-200 hover:bg-gray-700"
+                  >
+                    <ArrowTopRightOnSquareIcon className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 <button
                   onClick={() => setCreatingInSet(set.id!)}
                   title="Add button to this set"

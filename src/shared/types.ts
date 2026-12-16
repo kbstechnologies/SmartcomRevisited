@@ -290,6 +290,12 @@ export const MACRO_STEP_TYPES = [
   /** Open and connect every connection in a host group. Session control. */
   'openGroup',
   /**
+   * Start a program on this computer (another macro tool, a batch file), wait
+   * for it by default, then carry on. Each distinct command is approved once
+   * per computer before it first runs (electron/local-run.ts).
+   */
+  'runLocal',
+  /**
    * Turn broadcast on or off, so the steps after it run on every connected
    * session or only the one in front. Session control.
    */
@@ -359,6 +365,13 @@ const MacroStepBase = z.object({
   targetName: optionalText,
   /** `broadcast`: true turns broadcast on, false turns it off. */
   broadcastOn: z.boolean().default(true),
+
+  /** `runLocal`: the program to start, a path on this computer. */
+  localProgram: optionalText,
+  /** `runLocal`: its arguments; "quote" one with spaces. Supports `{{var}}`. */
+  localArgs: optionalText,
+  /** `runLocal`: wait for it to finish (up to `timeoutMs`) before going on. */
+  waitForExit: z.boolean().default(true),
   /**
    * Values handed to the callee, keyed by the callee's field name. Values may
    * themselves reference the caller's variables, e.g. `{ HOST: '{{TARGET}}' }`.

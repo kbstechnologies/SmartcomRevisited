@@ -45,24 +45,24 @@ const statusColour: Record<SftpTransfer['status'], string> = {
 }
 
 export default function SftpQueuePanel({ sessionId, expandedByDefault = false }: Props) {
-  const queue = useStore((store) => store.sftpQueue)
-  const cancel = useStore((store) => store.sftpCancel)
-  const cancelAll = useStore((store) => store.sftpCancelAll)
-  const clearFinished = useStore((store) => store.sftpClearFinished)
-  const retry = useStore((store) => store.sftpRetry)
-  const reveal = useStore((store) => store.sftpReveal)
+  const queue = useStore(store => store.sftpQueue)
+  const cancel = useStore(store => store.sftpCancel)
+  const cancelAll = useStore(store => store.sftpCancelAll)
+  const clearFinished = useStore(store => store.sftpClearFinished)
+  const retry = useStore(store => store.sftpRetry)
+  const reveal = useStore(store => store.sftpReveal)
 
   const [expanded, setExpanded] = useState(expandedByDefault)
 
-  const mine = queue.transfers.filter((transfer) => transfer.sessionId === sessionId)
+  const mine = queue.transfers.filter(transfer => transfer.sessionId === sessionId)
   const elsewhere = queue.transfers.filter(
-    (transfer) =>
+    transfer =>
       transfer.sessionId !== sessionId &&
       (transfer.status === 'queued' || transfer.status === 'active')
   ).length
 
   const running = mine.filter(
-    (transfer) => transfer.status === 'queued' || transfer.status === 'active'
+    transfer => transfer.status === 'queued' || transfer.status === 'active'
   ).length
 
   if (mine.length === 0 && elsewhere === 0) return null
@@ -88,11 +88,11 @@ export default function SftpQueuePanel({ sessionId, expandedByDefault = false }:
           <span
             role="button"
             tabIndex={0}
-            onClick={(event) => {
+            onClick={event => {
               event.stopPropagation()
               void cancelAll()
             }}
-            onKeyDown={(event) => {
+            onKeyDown={event => {
               if (event.key === 'Enter') {
                 event.stopPropagation()
                 void cancelAll()
@@ -103,15 +103,15 @@ export default function SftpQueuePanel({ sessionId, expandedByDefault = false }:
             Stop all
           </span>
         )}
-        {mine.some((transfer) => transfer.status !== 'queued' && transfer.status !== 'active') && (
+        {mine.some(transfer => transfer.status !== 'queued' && transfer.status !== 'active') && (
           <span
             role="button"
             tabIndex={0}
-            onClick={(event) => {
+            onClick={event => {
               event.stopPropagation()
               void clearFinished()
             }}
-            onKeyDown={(event) => {
+            onKeyDown={event => {
               if (event.key === 'Enter') {
                 event.stopPropagation()
                 void clearFinished()
@@ -133,7 +133,7 @@ export default function SftpQueuePanel({ sessionId, expandedByDefault = false }:
             </li>
           )}
 
-          {mine.map((transfer) => {
+          {mine.map(transfer => {
             const percent =
               transfer.size > 0
                 ? Math.min(100, Math.round((transfer.transferred / transfer.size) * 100))
@@ -142,7 +142,16 @@ export default function SftpQueuePanel({ sessionId, expandedByDefault = false }:
             return (
               <li key={transfer.id} className="px-3 py-1.5 border-b border-gray-800 last:border-0">
                 <div className="flex items-center gap-2">
-                  <span className="truncate text-xs text-gray-200 flex-1" title={transfer.remotePath}>
+                  <span
+                    className="text-[10px] text-gray-500 shrink-0"
+                    title={transfer.direction === 'upload' ? 'Upload' : 'Download'}
+                  >
+                    {transfer.direction === 'upload' ? '↑' : '↓'}
+                  </span>
+                  <span
+                    className="truncate text-xs text-gray-200 flex-1"
+                    title={transfer.remotePath}
+                  >
                     {transfer.remotePath}
                   </span>
                   <span className={clsx('text-[10px] shrink-0', statusColour[transfer.status])}>
@@ -152,7 +161,9 @@ export default function SftpQueuePanel({ sessionId, expandedByDefault = false }:
                   {(transfer.status === 'queued' || transfer.status === 'active') && (
                     <button
                       onClick={() => void cancel(transfer.id)}
-                      title="Stop this download"
+                      title={
+                        transfer.direction === 'upload' ? 'Stop this upload' : 'Stop this download'
+                      }
                       className="p-0.5 rounded hover:bg-gray-700 text-gray-400 shrink-0"
                     >
                       <XMarkIcon className="w-3 h-3" />
@@ -167,7 +178,7 @@ export default function SftpQueuePanel({ sessionId, expandedByDefault = false }:
                       <ArrowPathIcon className="w-3 h-3" />
                     </button>
                   )}
-                  {transfer.status === 'done' && (
+                  {transfer.status === 'done' && transfer.direction !== 'upload' && (
                     <button
                       onClick={() => void reveal(transfer.id)}
                       title="Show where it was saved"
@@ -196,8 +207,11 @@ export default function SftpQueuePanel({ sessionId, expandedByDefault = false }:
                 {transfer.status === 'failed' && transfer.error && (
                   <p className="mt-0.5 text-[10px] text-red-300">{transfer.error}</p>
                 )}
-                {transfer.status === 'done' && (
-                  <p className="mt-0.5 text-[10px] text-gray-500 truncate" title={transfer.localPath}>
+                {transfer.status === 'done' && transfer.direction !== 'upload' && (
+                  <p
+                    className="mt-0.5 text-[10px] text-gray-500 truncate"
+                    title={transfer.localPath}
+                  >
                     {transfer.localPath}
                   </p>
                 )}

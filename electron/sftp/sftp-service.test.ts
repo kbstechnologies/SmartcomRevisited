@@ -30,7 +30,7 @@ describe('SftpService', () => {
     ) => Promise<{ bytes: number }>
   ) =>
     new SftpService({
-      profileName: (sessionId) => `Host ${sessionId}`,
+      profileName: sessionId => `Host ${sessionId}`,
       download:
         onDownload ??
         ((_sessionId, remotePath, localPath, onProgress, shouldCancel) => {
@@ -59,7 +59,7 @@ describe('SftpService', () => {
         }),
     })
 
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
+  const settle = () => new Promise(resolve => setTimeout(resolve, 30))
 
   beforeEach(() => {
     directory = mkdtempSync(join(tmpdir(), 'sftp-queue-'))
@@ -128,15 +128,19 @@ describe('SftpService', () => {
     // need it.
     const service = build()
 
-    service.enqueue('session-1', directory, [{ remotePath: '/x/config.txt', name: 'config.txt', size: 10 }])
+    service.enqueue('session-1', directory, [
+      { remotePath: '/x/config.txt', name: 'config.txt', size: 10 },
+    ])
     await settle()
     pending.get('/x/config.txt')!.resolve()
     await settle()
 
-    service.enqueue('session-1', directory, [{ remotePath: '/y/config.txt', name: 'config.txt', size: 10 }])
+    service.enqueue('session-1', directory, [
+      { remotePath: '/y/config.txt', name: 'config.txt', size: 10 },
+    ])
     await settle()
 
-    const paths = service.getQueue().transfers.map((transfer) => transfer.localPath)
+    const paths = service.getQueue().transfers.map(transfer => transfer.localPath)
 
     expect(paths[0]).toBe(join(directory, 'config.txt'))
     expect(paths[1]).toBe(join(directory, 'config (2).txt'))
@@ -165,9 +169,7 @@ describe('SftpService', () => {
       { remotePath: '/x', name: 'show tech-support.txt', size: 10 },
     ])
 
-    expect(service.getQueue().transfers[0].localPath).toBe(
-      join(directory, 'show tech-support.txt')
-    )
+    expect(service.getQueue().transfers[0].localPath).toBe(join(directory, 'show tech-support.txt'))
   })
 
   // --------------------------------------------------------------- cancelling
@@ -181,10 +183,10 @@ describe('SftpService', () => {
     ])
     await settle()
 
-    const queued = service.getQueue().transfers.find((t) => t.remotePath === '/b.txt')!
+    const queued = service.getQueue().transfers.find(t => t.remotePath === '/b.txt')!
     service.cancel(queued.id)
 
-    expect(service.getQueue().transfers.find((t) => t.id === queued.id)!.status).toBe('cancelled')
+    expect(service.getQueue().transfers.find(t => t.id === queued.id)!.status).toBe('cancelled')
     expect(started).not.toContain('/b.txt')
   })
 
@@ -197,11 +199,11 @@ describe('SftpService', () => {
     ])
     await settle()
 
-    const active = service.getQueue().transfers.find((t) => t.remotePath === '/a.txt')!
+    const active = service.getQueue().transfers.find(t => t.remotePath === '/a.txt')!
     service.cancel(active.id)
     await settle()
 
-    expect(service.getQueue().transfers.find((t) => t.id === active.id)!.status).toBe('cancelled')
+    expect(service.getQueue().transfers.find(t => t.id === active.id)!.status).toBe('cancelled')
     // The queue keeps going rather than stalling behind the cancelled item.
     expect(started).toContain('/b.txt')
   })
@@ -218,7 +220,7 @@ describe('SftpService', () => {
     pending.get('/a.txt')!.reject(new Error('Permission denied'))
     await settle()
 
-    const failed = service.getQueue().transfers.find((t) => t.remotePath === '/a.txt')!
+    const failed = service.getQueue().transfers.find(t => t.remotePath === '/a.txt')!
 
     expect(failed.status).toBe('failed')
     expect(failed.error).toBe('Permission denied')
@@ -300,9 +302,9 @@ describe('SftpService', () => {
     await settle()
 
     expect(service.listPanes()).toEqual([])
-    expect(
-      service.getQueue().transfers.every((transfer) => transfer.status === 'cancelled')
-    ).toBe(true)
+    expect(service.getQueue().transfers.every(transfer => transfer.status === 'cancelled')).toBe(
+      true
+    )
   })
 
   it('tells watchers whenever the queue moves', async () => {
@@ -317,5 +319,47 @@ describe('SftpService', () => {
 
     expect(seen).toHaveBeenCalled()
     expect(service.getQueue().active).toBe(false)
+  })
+  it('sends uploads through the same one-at-a-time queue, paths unchanged', async () => {
+    const uploads: string[] = []
+    const releases: Array<() => void> = []
+    const service = new SftpService({
+      profileName: () => 'Host',
+      download: () => Promise.resolve({ bytes: 0 }),
+      upload: (_sessionId, localPath, remotePath, onProgress) => {
+        uploads.push(`${localPath} -> ${remotePath}`)
+        return new Promise(resolve =>
+          releases.push(() => {
+            onProgress(4, 4)
+            resolve({ bytes: 4 })
+          })
+        )
+      },
+    })
+
+    service.enqueueUploads('session-1', [
+      { localPath: 'C:/x/a.cfg', remotePath: '/etc/x/a.cfg', size: 4 },
+      { localPath: 'C:/x/b.cfg', remotePath: '/etc/x/b.cfg', size: 4 },
+    ])
+    await settle()
+
+    // One at a time, like downloads.
+    expect(uploads).toEqual(['C:/x/a.cfg -> /etc/x/a.cfg'])
+    releases.shift()!()
+    await settle()
+    expect(uploads).toHaveLength(2)
+    releases.shift()!()
+    await settle()
+
+    const transfers = service.getQueue().transfers
+    expect(transfers.every(transfer => transfer.direction === 'upload')).toBe(true)
+    expect(transfers.every(transfer => transfer.status === 'done')).toBe(true)
+    expect(transfers.map(transfer => transfer.localPath)).toEqual(['C:/x/a.cfg', 'C:/x/b.cfg'])
+  })
+
+  it('refuses uploads when no uploader is wired in', () => {
+    expect(() =>
+      build().enqueueUploads('session-1', [{ localPath: 'a', remotePath: '/a', size: 1 }])
+    ).toThrow(/not available/)
   })
 })

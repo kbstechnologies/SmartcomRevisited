@@ -28,6 +28,8 @@ export class WindowManager {
   private mainWindow: BrowserWindow | null = null
   private detached = new Map<number, { window: BrowserWindow; sessionIds: string[] }>()
   private activeSessionId: string | null = null
+  /** Popped-out button windows. They hold no sessions, only buttons. */
+  private buttonWindows = new Set<BrowserWindow>()
 
   constructor(private readonly options: CreateOptions) {}
 
@@ -40,6 +42,10 @@ export class WindowManager {
         if (!detachedWindow.isDestroyed()) detachedWindow.close()
       }
       this.detached.clear()
+      for (const buttons of this.buttonWindows) {
+        if (!buttons.isDestroyed()) buttons.close()
+      }
+      this.buttonWindows.clear()
     })
   }
 
@@ -52,6 +58,9 @@ export class WindowManager {
     const windows: BrowserWindow[] = []
     if (this.mainWindow && !this.mainWindow.isDestroyed()) windows.push(this.mainWindow)
     for (const { window } of this.detached.values()) {
+      if (!window.isDestroyed()) windows.push(window)
+    }
+    for (const window of this.buttonWindows) {
       if (!window.isDestroyed()) windows.push(window)
     }
     return windows
@@ -163,6 +172,46 @@ export class WindowManager {
     return { windowId, sessionIds: [...sessionIds], title: window.getTitle() }
   }
 
+  /**
+   * Opens button sets in a window of their own, for another monitor. Buttons
+   * pressed there act on the active session, wherever it is, exactly like the
+   * panel in the main window: the active session is tracked here, not per
+   * window. An empty list shows every set.
+   */
+  async popOutButtons(setIds: string[]): Promise<number> {
+    const cursor = screen.getCursorScreenPoint()
+    const { x, y, height } = screen.getDisplayNearestPoint(cursor).workArea
+
+    const window = new BrowserWindow({
+      width: 340,
+      height: Math.min(820, Math.round(height * 0.85)),
+      x: x + 40,
+      y: y + Math.round(height * 0.06),
+      minWidth: 240,
+      minHeight: 240,
+      backgroundColor: '#111827',
+      title: `${APP_NAME} — Buttons`,
+      webPreferences: {
+        preload: this.options.preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+      show: false,
+    })
+    this.buttonWindows.add(window)
+    window.on('closed', () => this.buttonWindows.delete(window))
+
+    const query = new URLSearchParams({ mode: 'buttons', sets: setIds.join(',') }).toString()
+    if (this.options.devServerUrl) {
+      await window.loadURL(`${this.options.devServerUrl}?${query}`)
+    } else {
+      await window.loadFile(this.options.indexPath, { search: query })
+    }
+    window.once('ready-to-show', () => window.show())
+    return window.id
+  }
+
   /** Closes a detached window; its sessions return to the main window's layout. */
   reattach(windowId: number): boolean {
     const entry = this.detached.get(windowId)
@@ -195,6 +244,10 @@ export class WindowManager {
       if (!window.isDestroyed()) window.close()
     }
     this.detached.clear()
+    for (const window of this.buttonWindows) {
+      if (!window.isDestroyed()) window.close()
+    }
+    this.buttonWindows.clear()
   }
 }
 

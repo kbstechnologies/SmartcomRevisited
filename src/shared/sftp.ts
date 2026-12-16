@@ -36,8 +36,13 @@ export interface SftpListing {
  */
 export type SftpTransferStatus = 'queued' | 'active' | 'done' | 'failed' | 'cancelled'
 
+/** Which way a transfer goes. Older queue entries have none and are downloads. */
+export type SftpDirection = 'download' | 'upload'
+
 export interface SftpTransfer {
   id: string
+  /** Absent means `download`, the only direction there used to be. */
+  direction?: SftpDirection
   sessionId: string
   /** Host label, so a queue watched from another window can name the device. */
   profileName: string

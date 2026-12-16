@@ -184,6 +184,22 @@ export const IpcRequestSchema = z.discriminatedUnion('channel', [
         .max(500),
     }),
   }),
+  /**
+   * Uploads files and folders (recursively) into a folder on the host.
+   *
+   * Either `pick` opens the system's own picker, or `paths` carries what was
+   * dropped on the explorer. Main asks once before anything is sent, naming
+   * the count, size and destination.
+   */
+  z.object({
+    channel: z.literal('sftp:upload'),
+    data: z.object({
+      sessionId: z.string(),
+      remoteDirectory: z.string().min(1).max(4096),
+      pick: z.enum(['files', 'folder']).optional(),
+      paths: z.array(z.string().min(1).max(4096)).max(500).optional(),
+    }),
+  }),
   z.object({ channel: z.literal('sftp:queue'), data: z.any().optional() }),
   z.object({
     channel: z.literal('sftp:cancel'),
@@ -555,6 +571,13 @@ export const IpcRequestSchema = z.discriminatedUnion('channel', [
     channel: z.literal('windows:set-active-session'),
     data: z.object({ sessionId: z.string().nullable() }),
   }),
+  /** A window holding button sets for another monitor; [] means every set. */
+  z.object({
+    channel: z.literal('windows:popout-buttons'),
+    data: z.object({ setIds: z.array(z.string()).max(500) }),
+  }),
+  /** Which session buttons act on, for a window that opened after it was set. */
+  z.object({ channel: z.literal('windows:active-session'), data: z.any().optional() }),
 
   // Clipboard — through the main process so it works in the sandboxed
   // renderer without depending on the async clipboard API's permissions.

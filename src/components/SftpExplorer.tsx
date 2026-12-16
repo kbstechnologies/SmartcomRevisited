@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { clsx } from 'clsx'
 import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
+  ArrowUpTrayIcon,
   ArrowUturnUpIcon,
   DocumentIcon,
+  FolderArrowDownIcon,
   FolderIcon,
   LinkIcon,
 } from '@heroicons/react/24/outline'
@@ -23,10 +25,14 @@ import type { Session } from '@shared/types'
  *
  * ## What it deliberately does not do
  *
- * **No uploads, no renaming, no deleting.** This is a way to get things *off* a
- * device. Every one of those other operations writes to production network
- * equipment from a file manager, where a misclick is indistinguishable from an
- * intention, and none of them is what anybody opened this for.
+ * **No renaming, no deleting.** Both change production equipment from a file
+ * manager, where a misclick is indistinguishable from an intention.
+ *
+ * Uploads are the exception, because copying a folder of configs or scripts
+ * onto a box is exactly what people open this for. They go into the folder on
+ * screen — Upload files, Upload folder, or drop from Explorer/Finder — and the
+ * main process asks once, naming the count, size and destination, before
+ * anything is written.
  *
  * **No recursive folder download.** Queueing a directory tree means walking it
  * first, which on a device with a large filesystem is a long silent pause
@@ -40,8 +46,11 @@ interface Props {
 }
 
 export default function SftpExplorer({ session, isActive }: Props) {
-  const list = useStore((store) => store.sftpList)
-  const enqueue = useStore((store) => store.sftpEnqueue)
+  const list = useStore(store => store.sftpList)
+  const enqueue = useStore(store => store.sftpEnqueue)
+  const upload = useStore(store => store.sftpUpload)
+  const queue = useStore(store => store.sftpQueue)
+  const [dragging, setDragging] = useState(false)
 
   const [path, setPath] = useState('.')
   const [entries, setEntries] = useState<SftpEntry[] | null>(null)
@@ -85,16 +94,16 @@ export default function SftpExplorer({ session, isActive }: Props) {
     if (!entries) return []
     const needle = filter.trim().toLowerCase()
     if (!needle) return entries
-    return entries.filter((entry) => entry.name.toLowerCase().includes(needle))
+    return entries.filter(entry => entry.name.toLowerCase().includes(needle))
   }, [entries, filter])
 
   const selectableNames = useMemo(
-    () => visible.filter((entry) => !entry.isDirectory).map((entry) => entry.name),
+    () => visible.filter(entry => !entry.isDirectory).map(entry => entry.name),
     [visible]
   )
 
   const toggle = (name: string) => {
-    setSelected((current) => {
+    setSelected(current => {
       const next = new Set(current)
       if (next.has(name)) next.delete(name)
       else next.add(name)
@@ -109,9 +118,9 @@ export default function SftpExplorer({ session, isActive }: Props) {
     setNote('')
 
     const files = names
-      .map((name) => entries?.find((entry) => entry.name === name))
+      .map(name => entries?.find(entry => entry.name === name))
       .filter((entry): entry is SftpEntry => Boolean(entry) && !entry!.isDirectory)
-      .map((entry) => ({
+      .map(entry => ({
         remotePath: path.endsWith('/') ? `${path}${entry.name}` : `${path}/${entry.name}`,
         name: entry.name,
         size: entry.size,
@@ -130,6 +139,47 @@ export default function SftpExplorer({ session, isActive }: Props) {
       // Cancelling the folder picker is a decision, not a failure.
       if (!/cancel/i.test(message)) setProblem(message)
     }
+  }
+
+  const sendUp = async (source: { pick: 'files' | 'folder' } | { paths: string[] }) => {
+    setProblem('')
+    setNote('')
+    try {
+      const result = await upload(session.id, path, source)
+      setNote(`Queued ${result.queued} file${result.queued === 1 ? '' : 's'} for upload to ${path}`)
+      // Folders exist as soon as this returns; show them now rather than
+      // after the files arrive.
+      void load(path)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/cancel/i.test(message)) setProblem(message)
+    }
+  }
+
+  // Refresh once this host's uploads have all finished, so what was sent shows.
+  const uploadsInFlight = queue.transfers.filter(
+    transfer =>
+      transfer.sessionId === session.id &&
+      transfer.direction === 'upload' &&
+      (transfer.status === 'queued' || transfer.status === 'active')
+  ).length
+  const previousInFlight = useRef(uploadsInFlight)
+  useEffect(() => {
+    if (previousInFlight.current > 0 && uploadsInFlight === 0 && entries !== null) {
+      void load(path)
+    }
+    previousInFlight.current = uploadsInFlight
+  }, [uploadsInFlight, entries, load, path])
+
+  const onDrop = (event: React.DragEvent) => {
+    event.preventDefault()
+    setDragging(false)
+    // Electron puts the real location on a dropped File as `path` (before
+    // Electron 32, which moves it to webUtils.getPathForFile).
+    const paths = Array.from(event.dataTransfer.files)
+      .map(file => (file as File & { path?: string }).path ?? '')
+      .filter(Boolean)
+    if (paths.length > 0) void sendUp({ paths })
   }
 
   const goUp = () => {
@@ -171,7 +221,7 @@ export default function SftpExplorer({ session, isActive }: Props) {
 
         <form
           className="flex-1 min-w-0"
-          onSubmit={(event) => {
+          onSubmit={event => {
             event.preventDefault()
             const value = new FormData(event.currentTarget).get('path')
             if (typeof value === 'string' && value.trim()) void load(value.trim())
@@ -193,11 +243,28 @@ export default function SftpExplorer({ session, isActive }: Props) {
         <input
           type="search"
           value={filter}
-          onChange={(event) => setFilter(event.target.value)}
+          onChange={event => setFilter(event.target.value)}
           placeholder="Filter"
           aria-label="Filter this folder"
           className="w-28 bg-gray-900 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200"
         />
+
+        <button
+          onClick={() => void sendUp({ pick: 'files' })}
+          disabled={loading || entries === null}
+          title={`Upload files into ${path}`}
+          className="p-1 rounded hover:bg-gray-700 text-gray-300 disabled:opacity-30"
+        >
+          <ArrowUpTrayIcon className="w-4 h-4" />
+        </button>
+        <button
+          onClick={() => void sendUp({ pick: 'folder' })}
+          disabled={loading || entries === null}
+          title={`Upload a folder, with everything in it, into ${path}`}
+          className="p-1 rounded hover:bg-gray-700 text-gray-300 disabled:opacity-30"
+        >
+          <FolderArrowDownIcon className="w-4 h-4" />
+        </button>
 
         <button
           onClick={() => void download([...selected])}
@@ -228,8 +295,28 @@ export default function SftpExplorer({ session, isActive }: Props) {
         </div>
       )}
 
-      {/* Listing */}
-      <div className="flex-1 min-h-0 overflow-auto">
+      {/* Listing — also where files and folders are dropped to upload them. */}
+      <div
+        className={clsx(
+          'flex-1 min-h-0 overflow-auto relative',
+          dragging && 'outline outline-2 -outline-offset-2 outline-blue-500'
+        )}
+        onDragOver={event => {
+          if (entries === null || !event.dataTransfer.types.includes('Files')) return
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'copy'
+          setDragging(true)
+        }}
+        onDragLeave={event => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false)
+        }}
+        onDrop={onDrop}
+      >
+        {dragging && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-blue-950/60 text-sm text-blue-100">
+            Drop to upload into {path}
+          </div>
+        )}
         {entries === null && !problem ? (
           <div className="p-4 text-xs text-gray-500">Reading…</div>
         ) : visible.length === 0 ? (
@@ -244,10 +331,8 @@ export default function SftpExplorer({ session, isActive }: Props) {
                   <input
                     type="checkbox"
                     aria-label="Select every file here"
-                    checked={
-                      selectableNames.length > 0 && selected.size === selectableNames.length
-                    }
-                    onChange={(event) =>
+                    checked={selectableNames.length > 0 && selected.size === selectableNames.length}
+                    onChange={event =>
                       setSelected(event.target.checked ? new Set(selectableNames) : new Set())
                     }
                     disabled={selectableNames.length === 0}
@@ -259,7 +344,7 @@ export default function SftpExplorer({ session, isActive }: Props) {
               </tr>
             </thead>
             <tbody>
-              {visible.map((entry) => (
+              {visible.map(entry => (
                 <tr
                   key={entry.name}
                   onDoubleClick={() =>

@@ -133,6 +133,12 @@ const BLOCKS: Record<MacroStepType, BlockMeta> = {
     accent: 'border-l-indigo-500',
     chip: 'bg-indigo-600',
   },
+  runLocal: {
+    label: 'Run local program',
+    hint: 'Start a program on this computer (e.g. another macro), wait, then go on',
+    accent: 'border-l-rose-500',
+    chip: 'bg-rose-600',
+  },
   openHost: {
     label: 'Open host',
     hint: 'Open and connect a saved connection; later steps run on it',
@@ -172,6 +178,7 @@ const PALETTE: MacroStepType[] = [
   'callMacro',
   'callSet',
   'setTitle',
+  'runLocal',
   'openHost',
   'openGroup',
   'broadcast',
@@ -186,7 +193,15 @@ export function makeStep(type: MacroStepType): MacroStep {
     pattern: type === 'expect' || type === 'if' || type === 'while' ? '\\$ $' : undefined,
     delayMs: 0,
     // For `while` this is the wait per attempt, not for the whole loop.
-    timeoutMs: type === 'expect' || type === 'if' || type === 'while' ? 10000 : undefined,
+    timeoutMs:
+      type === 'expect' || type === 'if' || type === 'while'
+        ? 10000
+        : type === 'runLocal'
+          ? 60000
+          : undefined,
+    localProgram: type === 'runLocal' ? '' : undefined,
+    localArgs: undefined,
+    waitForExit: true,
     args: {},
     fields: [],
     // A confirm is only worth adding for something worth stopping, so it
@@ -937,6 +952,53 @@ function StepList({ steps, onChange, macros, macroSets, currentMacroId, depth }:
                   <p className="text-xs text-gray-500">
                     Only this open session’s tab changes; the saved host keeps its name. Leave
                     empty to go back to the host name.
+                  </p>
+                </>
+              )}
+
+              {step.type === 'runLocal' && (
+                <>
+                  <input
+                    value={step.localProgram ?? ''}
+                    onChange={(event) => update(index, { localProgram: event.target.value })}
+                    placeholder="Program, e.g. C:\Program Files\AutoHotkey\v2\AutoHotkey.exe"
+                    className={`${inputClass} w-full font-mono`}
+                  />
+                  <input
+                    value={step.localArgs ?? ''}
+                    onChange={(event) => update(index, { localArgs: event.target.value })}
+                    placeholder={'Arguments, e.g. "C:\\Macros\\login.ahk" {{SESSION_HOST}}'}
+                    className={`${inputClass} w-full font-mono`}
+                  />
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-gray-300">
+                    <label className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={step.waitForExit !== false}
+                        onChange={(event) => update(index, { waitForExit: event.target.checked })}
+                      />
+                      Wait for it to finish
+                    </label>
+                    {step.waitForExit !== false && (
+                      <label className="flex items-center gap-1.5">
+                        up to
+                        <input
+                          type="number"
+                          min={1}
+                          value={Math.round((step.timeoutMs ?? 60000) / 1000)}
+                          onChange={(event) =>
+                            update(index, { timeoutMs: Math.max(1, Number(event.target.value) || 60) * 1000 })
+                          }
+                          className={`${inputClass} w-20`}
+                        />
+                        seconds
+                      </label>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-500">
+                    Runs on this computer, not the host. The first time, Smartcom asks before running
+                    it, and asks again if the command changes. A non-zero exit stops the button unless
+                    “Continue on error” is ticked.
                   </p>
                 </>
               )}
