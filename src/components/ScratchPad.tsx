@@ -14,6 +14,7 @@ import { useStore } from '../store/useStore'
 import { analysePrestage, type PrestageSource } from '@shared/prestage'
 import { interpolate } from '@shared/types'
 import PrestageVarsDialog from './PrestageVarsDialog'
+import { focusTerminal } from '../lib/terminalFocus'
 
 /**
  * The scratch pad: somewhere to stage text before it goes to a terminal.
@@ -196,8 +197,30 @@ export default function ScratchPad() {
     })
   }
 
-  /** Carries out an action on text whose variables are all answered. */
+  /**
+   * Puts the caret back in the pad, keeping the selection.
+   *
+   * Pressing a toolbar button moves focus onto the button, which leaves no
+   * visible caret anywhere and sends the next keystrokes nowhere.
+   */
+  const refocusPad = () => {
+    window.requestAnimationFrame(() => areaRef.current?.focus())
+  }
+
+  /**
+   * Carries out an action, then decides where the keyboard goes: to the
+   * terminal after a successful Insert or Send — Insert says "press Enter
+   * yourself", and Enter must reach the shell, not press Insert again — and
+   * back to the pad otherwise.
+   */
   const perform = async (action: PrestageAction, payload: string) => {
+    const delivered = await deliver(action, payload)
+    if (delivered && action !== 'copy' && focusTerminal(activeSessionId)) return
+    refocusPad()
+  }
+
+  /** Does the action; true when the text reached the terminal or clipboard. */
+  const deliver = async (action: PrestageAction, payload: string): Promise<boolean> => {
     const resolved = interpolate(payload, analysePrestage(payload, inputs).values)
     const filled = payload !== resolved
     const whole = payload === text
@@ -207,12 +230,12 @@ export default function ScratchPad() {
       say(
         `Copied ${whole ? 'everything' : 'the selection'}${filled ? ', variables filled in' : ''}.`
       )
-      return
+      return true
     }
 
     if (!activeSessionId) {
       say('No terminal in front to send it to.')
-      return
+      return false
     }
 
     if (action === 'insert') {
@@ -222,7 +245,7 @@ export default function ScratchPad() {
           ? 'Put on the command line — not run. Press Enter yourself.'
           : (result.reason ?? 'Could not insert that.')
       )
-      return
+      return result.inserted
     }
 
     const sent = await pasteToSession(activeSessionId, resolved)
@@ -231,6 +254,7 @@ export default function ScratchPad() {
         ? `Sent to ${activeSession?.profileName ?? 'the terminal'}.`
         : 'Session is not connected.'
     )
+    return sent
   }
 
   /**
@@ -267,7 +291,10 @@ export default function ScratchPad() {
         <span className="text-sm text-gray-300 flex-1">Scratch pad</span>
 
         <button
-          onClick={() => void writeClipboard(payloadText())}
+          onClick={() => {
+            void writeClipboard(payloadText())
+            refocusPad()
+          }}
           disabled={!text}
           title="Copy as typed, without filling in variables"
           className={iconButton}

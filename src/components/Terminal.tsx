@@ -12,6 +12,7 @@ import { terminalFontStack } from '../shared/terminal-font'
 import { primeSessionHistory, subscribeToSession } from '../lib/sessionStream'
 import { noteKeystrokes, noteOutput } from '../lib/commandLine'
 import { recordKeystrokes, recordOutput, registerScreenReader } from '../lib/buttonRecorder'
+import { registerTerminalFocus } from '../lib/terminalFocus'
 
 interface TerminalProps {
   sessionId: string
@@ -220,6 +221,9 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
         void sendToSession(sessionId, data)
       }
     })
+
+    // So the scratch pad can hand the keyboard back after Insert / Send.
+    const unregisterFocus = registerTerminalFocus(sessionId, () => xterm.focus())
 
     // The last few lines on screen, for a recording started mid-session.
     const unregisterScreen = registerScreenReader(sessionId, () => {
@@ -439,6 +443,7 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
       detachViewportScroll()
       dataSub.dispose()
       unregisterScreen()
+      unregisterFocus()
       resizeSub.dispose()
       scrollSub.dispose()
       writeSub.dispose()
