@@ -265,10 +265,12 @@ export class SyncService extends EventEmitter {
       if (!response) throw new Error(result?.message ?? 'Could not download changes.')
 
       const resolvedId = this.rememberWorkspace(response.workspace) ?? workspaceId
+      let applied = 0
 
       for (const change of response.changes) {
         try {
           this.options.applyRemoteChange(change)
+          applied++
         } catch (error) {
           // One malformed object must not stop the rest of the batch, and must
           // not stall the cursor for ever behind it. Logged and stepped over;
@@ -286,6 +288,10 @@ export class SyncService extends EventEmitter {
       // the two costs a redundant re-apply, which is idempotent; moving it
       // first would cost the changes themselves.
       if (resolvedId) this.options.setCursor(resolvedId, response.cursor)
+
+      // The database changed underneath the windows. Without this, connections
+      // and buttons that arrived stay invisible until the app is restarted.
+      if (applied > 0) this.emit('applied', applied)
 
       if (!response.more) return
     }

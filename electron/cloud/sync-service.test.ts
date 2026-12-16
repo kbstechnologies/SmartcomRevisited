@@ -152,6 +152,25 @@ describe('SyncService', () => {
     expect(cursors.get(PERSONAL)).toBe(42)
   })
 
+  it('tells the windows to reload when a pull wrote something, and only then', async () => {
+    // Without the event, buttons that arrived stayed invisible until restart.
+    respond('/api/v1/sync/pull', {
+      changes: [change({ objectId: 'remote-1', type: 'macro' }), change({ objectId: 'remote-2', type: 'macro' })],
+      cursor: 2,
+      more: false,
+    })
+    const service = build()
+    const events: number[] = []
+    service.on('applied', (count: number) => events.push(count))
+
+    await service.syncNow()
+    expect(events).toEqual([2])
+
+    respond('/api/v1/sync/pull', { changes: [], cursor: 2, more: false })
+    await service.syncNow()
+    expect(events).toEqual([2])
+  })
+
   // ---------------------------------------------------------------- outcomes
 
   it('treats a stale push as settled rather than retrying it forever', async () => {

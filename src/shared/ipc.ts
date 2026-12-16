@@ -620,6 +620,8 @@ export const EVENT_CHANNELS = [
   'cloud-status',
   /** Sync progress and its last error, pushed as a run starts and finishes. */
   'cloud-sync-status',
+  /** A pull wrote another device's changes; windows reload hosts and buttons. */
+  'cloud-sync-applied',
   'active-session-changed',
   'session-placement-changed',
   'update-status',

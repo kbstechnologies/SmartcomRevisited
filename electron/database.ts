@@ -284,6 +284,35 @@ export class DatabaseManager {
     this.repairAuditForeignKeys()
     this.dropLegacyNameUniqueness()
     this.createIndexesAndTriggers()
+    this.trackUntrackedObjects()
+  }
+
+  /**
+   * Queues for upload every object the change-tracking triggers have never seen.
+   *
+   * The triggers only record writes made after they were installed. Buttons
+   * and sets created on an older version, and never edited since, had no
+   * sync record at all, so they never uploaded, while hosts did because
+   * connecting re-saves them. A row with no record has never been synced by
+   * definition, so queueing it can't undo anything. Existing records are left
+   * alone, and the sweep is cheap enough to run on every start.
+   */
+  private trackUntrackedObjects(): void {
+    for (const [type, table] of [
+      ['group', 'connection_groups'],
+      ['macro_set', 'macro_sets'],
+      ['profile', 'profiles'],
+      ['macro', 'macros'],
+    ] as const) {
+      this.db
+        .prepare(
+          `INSERT INTO sync_records (type, object_id, revision, synced_revision, updated_at)
+           SELECT '${type}', id, 1, 0, CURRENT_TIMESTAMP FROM ${table}
+           WHERE true
+           ON CONFLICT(type, object_id) DO NOTHING`
+        )
+        .run()
+    }
   }
 
   /**
@@ -1395,6 +1424,17 @@ export class DatabaseManager {
    * would trade the same row forever.
    */
   applyRemoteChange(change: SyncChange): void {
+    // A local change not yet pushed is newer than anything the server can be
+    // sending. Push runs before pull, so this happens mostly when the pull
+    // itself just wrote here (a same-name merge moving buttons or deleting
+    // a duplicate set). The server also echoes this device's own earlier
+    // uploads, and letting that echo win would quietly undo the merge.
+    // The local change goes up on the next push and the server settles it.
+    const local = this.db
+      .prepare('SELECT revision, synced_revision FROM sync_records WHERE type = ? AND object_id = ?')
+      .get(change.type, change.objectId) as { revision: number; synced_revision: number } | undefined
+    if (local && local.revision > local.synced_revision) return
+
     this.db.transaction(() => {
       if (change.deletedAt) {
         this.deleteForSync(change.type, change.objectId)
@@ -1468,6 +1508,7 @@ export class DatabaseManager {
               set.color ?? null,
               JSON.stringify(normaliseTags(set.tags))
             )
+          this.mergeSameNamedSetInto(id, set.name)
           return
         }
         this.saveMacroSet(withId as unknown as MacroSet)
@@ -1484,6 +1525,7 @@ export class DatabaseManager {
         if (!macro.setId || this.getMacroSet(macro.setId) === null) return
 
         if (this.getMacro(id) === null) {
+          this.dropIdenticalLocalButton(id, macro)
           this.saveMacroRow(macro)
           return
         }
@@ -1491,6 +1533,80 @@ export class DatabaseManager {
         return
       }
     }
+  }
+
+  /**
+   * Two computers that each made (or imported) a set called "Cisco" end up
+   * with two sets of that name and different ids. Sync merges them into one.
+   *
+   * Both devices must pick the same survivor, or each would fold its set into
+   * the other's and tombstone the one the other kept. The lower id wins:
+   * when the arriving set's id is lower, the local set's buttons move into it,
+   * the profiles that showed the local set show the arriving one, and the
+   * local set is deleted. Those writes fire the sync triggers, so the next push
+   * tells the other device. When the local id is lower, nothing happens here;
+   * the other device does the merge and its tombstone arrives on a later pull.
+   */
+  private mergeSameNamedSetInto(survivorId: string, name: string): void {
+    if (!name) return
+
+    const losers = this.db
+      .prepare(
+        'SELECT id FROM macro_sets WHERE lower(name) = lower(?) AND id <> ? AND id > ?'
+      )
+      .all(name, survivorId, survivorId) as Array<{ id: string }>
+
+    for (const { id: loserId } of losers) {
+      // Buttons first: deleting the set cascades to whatever is still in it.
+      this.db.prepare('UPDATE macros SET set_id = ? WHERE set_id = ?').run(survivorId, loserId)
+      this.db
+        .prepare(
+          `UPDATE profiles SET macro_set_ids = replace(macro_set_ids, ?, ?)
+            WHERE macro_set_ids LIKE ?`
+        )
+        .run(`"${loserId}"`, `"${survivorId}"`, `%"${loserId}"%`)
+      this.repointInSteps(loserId, survivorId)
+      this.db.prepare('DELETE FROM macro_sets WHERE id = ?').run(loserId)
+    }
+  }
+
+  /**
+   * When a button arrives that this device already has under another id (same
+   * set, same name, same steps), keep one copy. The same lower-id rule as sets
+   * makes both devices keep the same copy. A button with the same name but
+   * different steps is kept alongside: the two differ, and picking one would
+   * quietly throw away someone's edit.
+   */
+  private dropIdenticalLocalButton(remoteId: string, macro: Macro): void {
+    const steps = JSON.stringify(macro.steps ?? [])
+    const twins = this.db
+      .prepare(
+        `SELECT id FROM macros
+          WHERE set_id = ? AND lower(name) = lower(?) AND steps_json = ?
+            AND id <> ? AND id > ?`
+      )
+      .all(macro.setId, macro.name ?? '', steps, remoteId, remoteId) as Array<{ id: string }>
+
+    for (const { id: twinId } of twins) {
+      this.repointInSteps(twinId, remoteId)
+      this.db
+        .prepare('UPDATE profiles SET startup_macro_id = ? WHERE startup_macro_id = ?')
+        .run(remoteId, twinId)
+      this.db.prepare('DELETE FROM macros WHERE id = ?').run(twinId)
+    }
+  }
+
+  /**
+   * Points `callSet` / `callMacro` steps at the surviving id. Ids are UUIDs and
+   * appear in steps_json only as quoted values, so a string replace is exact.
+   */
+  private repointInSteps(fromId: string, toId: string): void {
+    this.db
+      .prepare(
+        `UPDATE macros SET steps_json = replace(steps_json, ?, ?)
+          WHERE steps_json LIKE ?`
+      )
+      .run(`"${fromId}"`, `"${toId}"`, `%"${fromId}"%`)
   }
 
   private deleteForSync(type: SyncObjectType, id: string): void {
@@ -1501,9 +1617,23 @@ export class DatabaseManager {
       case 'profile':
         this.deleteProfile(id)
         return
-      case 'macro_set':
+      case 'macro_set': {
+        // Deleting the set cascades to its buttons, and the triggers record
+        // each as a local delete waiting to go up. These deletes came from the
+        // other device, which has either deleted those buttons too or moved
+        // them to another set (a same-name merge). Pushing them as deletes
+        // would destroy the moved copies everywhere. Mark them settled instead.
+        const members = this.db
+          .prepare('SELECT id FROM macros WHERE set_id = ?')
+          .all(id) as Array<{ id: string }>
         this.deleteMacroSet(id)
+        const settle = this.db.prepare(
+          `UPDATE sync_records SET synced_revision = revision
+            WHERE type = 'macro' AND object_id = ?`
+        )
+        for (const member of members) settle.run(member.id)
         return
+      }
       case 'macro':
         this.deleteMacro(id)
         return

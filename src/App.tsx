@@ -187,12 +187,24 @@ function App() {
     // detached one that never opened the account panel.
     const onCloudStatus = (state: any) => useStore.getState().setCloudState(state)
     const onCloudSyncStatus = (status: any) => useStore.getState().setCloudSyncStatus(status)
+    // Another device's connections and buttons were written to the database;
+    // reread everything the sidebar and button panel draw from.
+    const onCloudSyncApplied = () => {
+      const store = useStore.getState()
+      void Promise.all([
+        store.loadConnectionGroups(),
+        store.loadProfiles(),
+        store.loadMacroSets(),
+        store.loadMacros(),
+      ])
+    }
     const onSftpQueue = (queue: any) => useStore.getState().setSftpQueue(queue)
     const onSftpPanes = (payload: any) => useStore.getState().setSftpPanes(payload.sessionIds ?? [])
 
     window.electronAPI.on('tldr-status', onTldrStatus)
     window.electronAPI.on('cloud-status', onCloudStatus)
     window.electronAPI.on('cloud-sync-status', onCloudSyncStatus)
+    window.electronAPI.on('cloud-sync-applied', onCloudSyncApplied)
     window.electronAPI.on('sftp-queue-changed', onSftpQueue)
     window.electronAPI.on('sftp-panes-changed', onSftpPanes)
 
@@ -209,6 +221,7 @@ function App() {
       window.electronAPI.off('tldr-status', onTldrStatus)
       window.electronAPI.off('cloud-status', onCloudStatus)
       window.electronAPI.off('cloud-sync-status', onCloudSyncStatus)
+      window.electronAPI.off('cloud-sync-applied', onCloudSyncApplied)
       window.electronAPI.off('sftp-queue-changed', onSftpQueue)
       window.electronAPI.off('sftp-panes-changed', onSftpPanes)
     }

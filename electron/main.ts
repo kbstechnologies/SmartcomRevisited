@@ -341,6 +341,10 @@ class SmartcomRevisitedApp {
       this.windows.broadcast('cloud-sync-status', status)
     })
 
+    this.sync.on('applied', (count: number) => {
+      this.windows.broadcast('cloud-sync-applied', { count })
+    })
+
     this.vault = new VaultService({
       request: (method, path, body) => this.cloud.requestJson(method, path, body),
       log: (event, detail) => console.log(`[vault] ${event}`, detail ?? ''),
