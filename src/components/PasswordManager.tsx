@@ -6,6 +6,7 @@ import {
   ClipboardDocumentIcon,
 } from '@heroicons/react/24/outline'
 import { isValidSecretName, secretRef } from '@shared/secret-refs'
+import PasswordCloudPanel from './PasswordCloudPanel'
 
 interface PasswordEntry {
   name: string
@@ -113,6 +114,8 @@ export default function PasswordManager({ onClose }: { onClose: () => void }) {
         </div>
 
         <div className="overflow-y-auto p-4 space-y-4">
+          <PasswordCloudPanel onSynced={() => void load()} />
+
           <p className="text-xs text-gray-400">
             Stored in this computer&rsquo;s keychain. Put <span className="font-mono text-gray-200">{'{{secret:NAME}}'}</span> in
             a connection&rsquo;s password box or in a button step; the value is filled in only as it is sent, and the audit

@@ -127,6 +127,12 @@ const BLOCKS: Record<MacroStepType, BlockMeta> = {
     accent: 'border-l-teal-500',
     chip: 'bg-teal-600',
   },
+  setTitle: {
+    label: 'Set title',
+    hint: 'Rename this session’s tab while the button runs (not the saved host)',
+    accent: 'border-l-indigo-500',
+    chip: 'bg-indigo-600',
+  },
   openHost: {
     label: 'Open host',
     hint: 'Open and connect a saved connection; later steps run on it',
@@ -165,6 +171,7 @@ const PALETTE: MacroStepType[] = [
   'upload',
   'callMacro',
   'callSet',
+  'setTitle',
   'openHost',
   'openGroup',
   'broadcast',
@@ -917,6 +924,21 @@ function StepList({ steps, onChange, macros, macroSets, currentMacroId, depth }:
                   countNoun="groups"
                   clearable
                 />
+              )}
+
+              {step.type === 'setTitle' && (
+                <>
+                  <input
+                    value={step.title ?? ''}
+                    onChange={(event) => update(index, { title: event.target.value })}
+                    placeholder="New tab title, e.g. {{SESSION_HOST}} — UPGRADING"
+                    className={`${inputClass} w-full`}
+                  />
+                  <p className="text-xs text-gray-500">
+                    Only this open session’s tab changes; the saved host keeps its name. Leave
+                    empty to go back to the host name.
+                  </p>
+                </>
               )}
 
               {step.type === 'broadcast' && (

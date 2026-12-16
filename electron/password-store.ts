@@ -114,6 +114,28 @@ export class PasswordStore {
     return entry
   }
 
+  /**
+   * Writes an entry exactly as it came from the cloud vault, keeping its
+   * `updatedAt` so the next sync does not see it as a fresh local change.
+   */
+  async importEntry(entry: PasswordEntry, password: string): Promise<PasswordEntry> {
+    if (!isValidSecretName(entry.name)) throw new Error(`Invalid entry name from sync: ${entry.name}`)
+    await this.backend.setPassword(this.service, passwordAccount(entry.name), password)
+    const stored: PasswordEntry = {
+      name: entry.name,
+      username: entry.username || undefined,
+      note: entry.note || undefined,
+      updatedAt: entry.updatedAt,
+    }
+    this.entries.set(entry.name, stored)
+    this.persist()
+    return stored
+  }
+
+  get(name: string): PasswordEntry | undefined {
+    return this.entries.get(name)
+  }
+
   async remove(name: string): Promise<boolean> {
     const had = this.entries.delete(name)
     await this.backend.deletePassword(this.service, passwordAccount(name))

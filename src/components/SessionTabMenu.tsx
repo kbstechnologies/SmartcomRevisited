@@ -5,6 +5,7 @@ import {
 } from '@heroicons/react/24/outline'
 import ContextMenu from './ContextMenu'
 import type { Session } from '@shared/types'
+import { sessionLabel } from '@shared/session-title'
 
 interface Props {
   session: Session
@@ -60,7 +61,7 @@ export default function SessionTabMenu({
   return (
     <ContextMenu x={x} y={y} onClose={onClose} className="w-56">
       <p className="px-3 py-1 text-[10px] uppercase tracking-wide text-gray-500 truncate">
-        {session.profileName}
+        {sessionLabel(session)}
       </p>
 
       <button

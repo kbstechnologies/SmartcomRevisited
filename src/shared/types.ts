@@ -274,6 +274,12 @@ export const MACRO_STEP_TYPES = [
   /** Run every button in another set, in order. */
   'callSet',
   /**
+   * Change the title on the tab of the session this step runs on, for that
+   * open session only. Uses `title`; empty goes back to the connection's name.
+   * An ordinary step, so it works anywhere in a button (session-title.ts).
+   */
+  'setTitle',
+  /**
    * Open and connect a saved connection, then make it the target of the steps
    * that follow. Session control: only at the top level of a button, run by
    * the window rather than inside one shell (see session-control.ts).
@@ -304,7 +310,10 @@ const MacroStepBase = z.object({
 
   /** `pause` / `confirm`: message shown to the operator. */
   message: optionalText,
-  /** `form` / `confirm`: heading on the popup. */
+  /**
+   * `form` / `confirm`: heading on the popup. `setTitle`: the new tab title;
+   * supports `{{var}}`, empty goes back to the connection's name.
+   */
   title: optionalText,
   /** `confirm`: label on the button that carries on. Defaults to "Yes". */
   confirmLabel: optionalText,
@@ -539,6 +548,11 @@ export const SessionSchema = z.object({
    * Optional so a session from an older main process still parses.
    */
   transport: z.enum(['ssh', 'serial', 'local']).optional(),
+  /**
+   * Tab title set by a button's "Set title" step, for this open session only.
+   * Absent means the tab shows `profileName`. Never written to the profile.
+   */
+  title: optionalText,
 })
 
 /** How terminals are arranged in the workspace. */

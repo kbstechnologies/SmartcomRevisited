@@ -34,6 +34,7 @@ import AssistantPanel from './AssistantPanel'
 import AssistantSettings from './AssistantSettings'
 import TldrPanel from './TldrPanel'
 import ScratchPad from './ScratchPad'
+import QuickConnectDialog from './QuickConnectDialog'
 
 /** Side panel width limits, in pixels. 384 matches the previous fixed w-96. */
 const MIN_PANEL_WIDTH = 240
@@ -336,6 +337,7 @@ export default function Layout() {
       {activeDialog === 'passwords' && <PasswordManager onClose={() => setActiveDialog(null)} />}
       {activeDialog === 'about' && <AboutDialog onClose={() => setActiveDialog(null)} />}
       {activeDialog === 'cloud' && <CloudAccountPanel onClose={() => setActiveDialog(null)} />}
+      {activeDialog === 'quick-connect' && <QuickConnectDialog onClose={() => setActiveDialog(null)} />}
       {showAssistantSettings && (
         <AssistantSettings onClose={() => setShowAssistantSettings(false)} />
       )}

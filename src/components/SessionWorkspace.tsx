@@ -4,6 +4,7 @@ import {
   XMarkIcon,
   PlayIcon,
   PlusIcon,
+  BoltIcon,
   Squares2X2Icon,
   WindowIcon,
   ArrowsPointingOutIcon,
@@ -19,9 +20,11 @@ import TldrIndicator from './TldrIndicator'
 import SessionTabMenu from './SessionTabMenu'
 import DownloadFileDialog from './DownloadFileDialog'
 import SftpExplorer from './SftpExplorer'
+import { RecentConnectionsMenu, RecentConnectionsPanel } from './RecentConnections'
 import { selectVisibleSession } from '../lib/paneSelection'
 import { isSftpPaneId, sessionIdFromPane, sftpPaneId } from '@shared/sftp'
 import type { LayoutMode, Session } from '@shared/types'
+import { sessionLabel } from '@shared/session-title'
 
 const MODE_BUTTONS: Array<{ mode: LayoutMode; label: string; Icon: typeof WindowIcon }> = [
   { mode: 'tabs', label: 'Tabs', Icon: WindowIcon },
@@ -69,6 +72,7 @@ export default function SessionWorkspace() {
   const sessionLogs = useStore((state) => state.sessionLogs)
 
   const setActiveSession = useStore((state) => state.setActiveSession)
+  const setActiveDialog = useStore((state) => state.setActiveDialog)
   const setLayoutMode = useStore((state) => state.setLayoutMode)
   const setBroadcastInput = useStore((state) => state.setBroadcastInput)
   const closeSession = useStore((state) => state.closeSession)
@@ -361,6 +365,19 @@ export default function SessionWorkspace() {
           </button>
         )}
 
+        {!isDetached && <RecentConnectionsMenu />}
+
+        {!isDetached && (
+          <button
+            onClick={() => setActiveDialog('quick-connect')}
+            title="Quick Connect — a one-off SSH session, nothing saved (Ctrl+Shift+Q)"
+            className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-gray-700 text-gray-200 hover:bg-gray-600 border border-gray-600"
+          >
+            <BoltIcon className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Quick</span>
+          </button>
+        )}
+
         {!isDetached && (
           <button
             onClick={() => setShowProfileSelector(true)}
@@ -416,7 +433,7 @@ export default function SessionWorkspace() {
                 />
               )}
               <span className="truncate">
-                {isExplorer ? `${session.profileName} — files` : session.profileName}
+                {isExplorer ? `${session.profileName} — files` : sessionLabel(session)}
               </span>
               {/*
                 On the tab rather than only in the button panel: the whole point
@@ -474,6 +491,14 @@ export default function SessionWorkspace() {
                 <PlusIcon className="w-4 h-4 mr-2" />
                 New connection
               </button>
+              <button
+                onClick={() => setActiveDialog('quick-connect')}
+                className="inline-flex items-center px-3 py-2 ml-2 rounded bg-gray-700 text-gray-200 hover:bg-gray-600 border border-gray-600"
+              >
+                <BoltIcon className="w-4 h-4 mr-2" />
+                Quick Connect
+              </button>
+              {!isDetached && <RecentConnectionsPanel />}
             </div>
           </div>
         ) : (
@@ -531,7 +556,7 @@ export default function SessionWorkspace() {
                         />
                       )}
                       <span className="truncate flex-1">
-                        {isExplorer ? `${session.profileName} — files` : session.profileName}
+                        {isExplorer ? `${session.profileName} — files` : sessionLabel(session)}
                       </span>
                       {!isExplorer && busyOn(session.id) && (
                         <PlayIcon

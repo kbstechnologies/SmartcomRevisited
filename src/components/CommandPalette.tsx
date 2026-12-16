@@ -232,6 +232,22 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
     },
 
     {
+      id: 'quick-connect',
+      title: 'Quick Connect…',
+      description: 'Open a one-off SSH session without saving a connection (Ctrl+Shift+Q)',
+      category: 'profiles' as const,
+      action: () => {
+        onClose()
+        setActiveDialog('quick-connect')
+      },
+      icon: (
+        <div className="w-8 h-8 bg-yellow-600 rounded-lg flex items-center justify-center">
+          <span className="text-lg">⚡</span>
+        </div>
+      )
+    },
+
+    {
       id: 'new-profile',
       title: 'New Connection Profile',
       description: 'Create a new SSH connection profile',

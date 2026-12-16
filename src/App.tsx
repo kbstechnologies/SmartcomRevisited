@@ -46,6 +46,20 @@ function App() {
     { enableOnFormTags: true }
   )
 
+  /**
+   * Quick Connect. Ctrl+Shift+Q was free (see the note on Ctrl+Shift+T above);
+   * the terminal handles it too, for the same reason.
+   */
+  useHotkeys(
+    'cmd+shift+q,ctrl+shift+q',
+    (event) => {
+      event.preventDefault()
+      if (isDetached) return
+      useStore.getState().setActiveDialog('quick-connect')
+    },
+    { enableOnFormTags: true }
+  )
+
   // A detached window is opened with ?mode=detached and the sessions it owns.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
@@ -128,6 +142,15 @@ function App() {
 
     const onConfirmRequest = (payload: any) => setPendingConfirm(payload)
 
+    // A "Set title" button step: patch the one session in place rather than
+    // reloading the list, so a busy button does not refetch on every rename.
+    const onTitleChanged = ({ sessionId, title }: { sessionId: string; title: string | null }) =>
+      useStore.setState((state) => ({
+        sessions: state.sessions.map((session) =>
+          session.id === sessionId ? { ...session, title: title ?? undefined } : session
+        ),
+      }))
+
     const onStatus = () => {
       void loadSessions()
     }
@@ -155,6 +178,7 @@ function App() {
     window.electronAPI.on('macro-running-changed', onRunningChanged)
     window.electronAPI.on('macro-form-request', onFormRequest)
     window.electronAPI.on('macro-confirm-request', onConfirmRequest)
+    window.electronAPI.on('session-title-changed', onTitleChanged)
     window.electronAPI.on('session-status-changed', onStatus)
     window.electronAPI.on('active-session-changed', onActiveSession)
     window.electronAPI.on('session-placement-changed', onPlacement)
@@ -178,6 +202,7 @@ function App() {
       window.electronAPI.off('macro-running-changed', onRunningChanged)
       window.electronAPI.off('macro-form-request', onFormRequest)
       window.electronAPI.off('macro-confirm-request', onConfirmRequest)
+      window.electronAPI.off('session-title-changed', onTitleChanged)
       window.electronAPI.off('session-status-changed', onStatus)
       window.electronAPI.off('active-session-changed', onActiveSession)
       window.electronAPI.off('session-placement-changed', onPlacement)

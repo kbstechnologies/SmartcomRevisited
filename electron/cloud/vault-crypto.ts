@@ -1,6 +1,8 @@
 import {
+  constants as cryptoConstants,
   createCipheriv,
   createDecipheriv,
+  publicEncrypt,
   randomBytes,
   scrypt as scryptCallback,
   timingSafeEqual,
@@ -320,3 +322,21 @@ function assertUsablePassphrase(passphrase: string): void {
     )
   }
 }
+
+/**
+ * Encrypts the master key to the server's recovery (escrow) public key.
+ *
+ * Recovery decision (Nathan, 2026-12-12): a forgotten passphrase can be
+ * recovered with the account's authenticator code AND an emailed code. The
+ * server can therefore open this copy once both are presented, so a vault with
+ * an escrow copy is not zero-knowledge against the server operator. RSA-OAEP
+ * with SHA-1 padding, the default on both sides (Node `publicEncrypt`, PHP
+ * `OPENSSL_PKCS1_OAEP_PADDING`).
+ */
+export function escrowMasterKey(masterKey: Buffer, publicKeyPem: string): string {
+  return publicEncrypt(
+    { key: publicKeyPem, padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' },
+    masterKey
+  ).toString('base64')
+}
+

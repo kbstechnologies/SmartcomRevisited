@@ -48,6 +48,12 @@ export const IpcRequestSchema = z.discriminatedUnion('channel', [
   // Sessions
   z.object({ channel: z.literal('sessions:list'), data: z.any().optional() }),
   z.object({ channel: z.literal('sessions:open'), data: z.object({ profileId: z.string() }) }),
+  /**
+   * Quick Connect: a one-off SSH session from host/user/auth typed in the
+   * dialog. The payload is re-validated in main with `QuickConnectSchema`,
+   * which is strict, so only the SSH fields get through.
+   */
+  z.object({ channel: z.literal('sessions:open-quick'), data: z.record(z.unknown()) }),
   z.object({
     channel: z.literal('sessions:open-many'),
     data: z.object({ profileIds: z.array(z.string()).min(1) }),
@@ -310,6 +316,38 @@ export const IpcRequestSchema = z.discriminatedUnion('channel', [
     }),
   }),
   z.object({ channel: z.literal('passwords:delete'), data: z.object({ name: z.string() }) }),
+  // SmartCom Cloud vault + password sync (1.8.3). Passphrases and codes go
+  // in; no stored value ever comes back.
+  z.object({ channel: z.literal('vault:status'), data: z.any().optional() }),
+  z.object({
+    channel: z.literal('vault:create'),
+    data: z.object({ passphrase: z.string().min(1).max(1024) }),
+  }),
+  z.object({
+    channel: z.literal('vault:unlock'),
+    data: z.object({ passphrase: z.string().min(1).max(1024) }),
+  }),
+  z.object({ channel: z.literal('vault:lock'), data: z.any().optional() }),
+  z.object({
+    channel: z.literal('vault:change-passphrase'),
+    data: z.object({ current: z.string().min(1).max(1024), next: z.string().min(1).max(1024) }),
+  }),
+  z.object({ channel: z.literal('vault:recovery-start'), data: z.any().optional() }),
+  z.object({
+    channel: z.literal('vault:recovery-complete'),
+    data: z.object({
+      emailCode: z.string().min(1).max(32),
+      totp: z.string().min(1).max(16),
+      newPassphrase: z.string().min(1).max(1024),
+    }),
+  }),
+  z.object({ channel: z.literal('passwords:sync'), data: z.any().optional() }),
+  // Which password-manager entry a saved connection uses, by name only (null
+  // when its password is typed text). Never returns the stored value.
+  z.object({
+    channel: z.literal('passwords:profile-ref'),
+    data: z.object({ profileId: z.string().min(1) }),
+  }),
 
   // SSH keys
   z.object({ channel: z.literal('keys:list'), data: z.any().optional() }),
@@ -560,6 +598,8 @@ export const EVENT_CHANNELS = [
   'macro-running-changed',
   'macro-form-request',
   'macro-confirm-request',
+  /** A button's "Set title" step renamed a session's tab (session only). */
+  'session-title-changed',
   'ai-stream',
   /**
    * Progress of a manual SFTP download. A capture file is routinely hundreds

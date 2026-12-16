@@ -8,6 +8,7 @@ import { ArrowDownIcon } from '@heroicons/react/24/solid'
 import '@xterm/xterm/css/xterm.css'
 import { useStore } from '../store/useStore'
 import { contextMenuAction, shouldCopyOnSelect } from '../shared/terminal-mouse'
+import { terminalFontStack } from '../shared/terminal-font'
 import { primeSessionHistory, subscribeToSession } from '../lib/sessionStream'
 import { noteKeystrokes, noteOutput } from '../lib/commandLine'
 
@@ -139,8 +140,7 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
     const xterm = new XTerm({
       theme: THEME,
       fontSize: settings.fontSize || 14,
-      fontFamily:
-        settings.fontFamily || 'JetBrains Mono, Monaco, Menlo, Ubuntu Mono, monospace',
+      fontFamily: terminalFontStack(settings.fontFamily),
       scrollback: settings.scrollback || 5000,
       cursorBlink: true,
       cursorStyle: 'block',
@@ -344,6 +344,12 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
         useStore.getState().setTldrSearchOpen(true)
         return false
       }
+      // Quick Connect, same reasoning as the tldr key above.
+      if (event.key === 'Q' || event.key === 'q') {
+        if (useStore.getState().isDetachedWindow) return true
+        useStore.getState().setActiveDialog('quick-connect')
+        return false
+      }
       return true
     })
 
@@ -442,7 +448,7 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
     const xterm = xtermRef.current
     if (!xterm) return
     if (settings.fontSize) xterm.options.fontSize = settings.fontSize
-    if (settings.fontFamily) xterm.options.fontFamily = settings.fontFamily
+    xterm.options.fontFamily = terminalFontStack(settings.fontFamily)
     if (settings.scrollback) xterm.options.scrollback = settings.scrollback
     try {
       fitAddonRef.current?.fit()

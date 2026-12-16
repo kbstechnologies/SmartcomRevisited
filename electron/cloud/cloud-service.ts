@@ -517,17 +517,42 @@ export class CloudService extends EventEmitter {
   async postWithStatus<T>(
     path: string,
     body: unknown
-  ): Promise<{ status: number; body: T | null } | null> {
+  ): Promise<{ status: number; body: T | null; message?: string } | null> {
     const response = await this.request(path, { method: 'POST', body })
 
     if (!response) return null
 
     if (!response.ok) {
       this.error = await this.describeFailure(response)
-      return { status: response.status, body: null }
+      return { status: response.status, body: null, message: this.error.message }
     }
 
     return { status: response.status, body: (await response.json()) as T }
+  }
+
+  /**
+   * Any authenticated JSON request, for the vault (1.8.3).
+   *
+   * Null means the server answered 404 and nothing else. Every other failure
+   * throws with the server's message, because the vault must not read "could
+   * not ask" as "there is no vault" — that is how a vault gets created over an
+   * existing one and everything in it is lost.
+   */
+  async requestJson<T>(method: string, path: string, body?: unknown): Promise<T | null> {
+    const response = await this.request(path, { method, body })
+
+    if (!response) {
+      throw new Error(this.error?.message ?? 'SmartCom Cloud could not be reached.')
+    }
+
+    if (response.status === 404) return null
+
+    if (!response.ok) {
+      this.error = await this.describeFailure(response)
+      throw new Error(this.error.message)
+    }
+
+    return (await response.json()) as T
   }
 
   /** Whether a request could be attempted at all. */

@@ -9,6 +9,9 @@ import { clsx } from 'clsx'
 import { useStore } from '../store/useStore'
 import { isMfaChallenge, type CloudDevice } from '@shared/cloud'
 
+/** Payment is off for now; flip to true when billing goes live. */
+const SHOW_BILLING = false
+
 /**
  * The SmartCom Cloud account panel.
  *
@@ -297,6 +300,7 @@ export default function CloudAccountPanel({ onClose }: CloudAccountPanelProps) {
                       {state.account?.entitlements.plan_label ?? '—'}
                     </dd>
                   </div>
+                  {SHOW_BILLING && (
                   <div className="flex justify-between gap-4">
                     <dt className="text-gray-400">Status</dt>
                     <dd className="text-gray-200">
@@ -306,7 +310,8 @@ export default function CloudAccountPanel({ onClose }: CloudAccountPanelProps) {
                       )}
                     </dd>
                   </div>
-                  {state.account?.subscription.current_period_end && (
+                  )}
+                  {SHOW_BILLING && state.account?.subscription.current_period_end && (
                     <div className="flex justify-between gap-4">
                       <dt className="text-gray-400">
                         {state.account.subscription.cancel_at_period_end ? 'Access until' : 'Renews'}
@@ -396,7 +401,10 @@ export default function CloudAccountPanel({ onClose }: CloudAccountPanelProps) {
               </section>
 
               {/* ------------------------------------------------- subscription */}
-              {state.billing?.available && (
+              {/* Payment is switched off for now (2026-12-15): every verified
+                  account syncs without subscribing, so the subscription block
+                  is hidden. Flip SHOW_BILLING back on when billing goes live. */}
+              {SHOW_BILLING && state.billing?.available && (
                 <section className="space-y-3">
                   <h3 className="text-sm font-medium text-gray-200">Subscription</h3>
 
@@ -446,7 +454,7 @@ export default function CloudAccountPanel({ onClose }: CloudAccountPanelProps) {
                 </section>
               )}
 
-              {state.billing && !state.billing.available && (
+              {SHOW_BILLING && state.billing && !state.billing.available && (
                 <p className="text-xs text-gray-500">
                   Subscriptions are not open on this server yet.
                 </p>

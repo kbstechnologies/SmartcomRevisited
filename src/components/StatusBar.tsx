@@ -6,6 +6,7 @@ import {
   SignalIcon,
 } from '@heroicons/react/24/outline'
 import { useStore } from '../store/useStore'
+import { sessionLabel } from '@shared/session-title'
 
 const STATUS_TEXT: Record<string, { text: string; color: string }> = {
   connected: { text: 'Connected', color: 'text-green-400' },
@@ -34,7 +35,7 @@ export default function StatusBar() {
         <ServerIcon className="w-3.5 h-3.5 shrink-0" />
         <span className="truncate">
           {activeSession
-            ? `${activeSession.profileName}`
+            ? sessionLabel(activeSession)
             : 'No session'}
         </span>
         {status && <span className={status.color}>{status.text}</span>}

@@ -1212,13 +1212,16 @@ export class DatabaseManager {
     // The label is denormalised on purpose: the connection it names can be
     // deleted later, and an entry reading "unknown host" would be useless.
     const label = log.profileLabel ?? this.describeProfile(log.profileId)
+    // Quick Connect ids (`quick:<uuid>`) are not rows in `profiles`, and the
+    // column is a foreign key; main.ts supplies the label for those.
+    const profileId = log.profileId?.startsWith('quick:') ? null : log.profileId ?? null
 
     this.db.prepare(`
       INSERT INTO audit_logs
       (user_machine, session_id, profile_id, profile_label, macro_id, macro_name, commands_json, result, stdout_snippet, stderr_snippet)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      log.userMachine, log.sessionId, log.profileId ?? null, label, log.macroId, log.macroName,
+      log.userMachine, log.sessionId, profileId, label, log.macroId, log.macroName,
       JSON.stringify(log.commands), log.result, log.stdoutSnippet, log.stderrSnippet
     )
   }

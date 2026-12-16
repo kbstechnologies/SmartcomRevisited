@@ -1,7 +1,7 @@
 import { app, BrowserWindow, Menu, ipcMain, shell, dialog, clipboard } from 'electron'
 import { basename, join } from 'path'
 import { hostname } from 'os'
-import { writeFileSync, readFileSync, mkdirSync, statSync } from 'fs'
+import { writeFileSync, readFileSync, mkdirSync, statSync, renameSync } from 'fs'
 import { stat } from 'fs/promises'
 import { keytar, getKeychainManager } from './keychain'
 import { DatabaseManager } from './database'
@@ -35,6 +35,7 @@ import {
   interpolate,
 } from '../src/shared/types'
 import { APP_NAME, REPOSITORY_URL, VAULT_SERVICE } from '../src/shared/constants'
+import { singleSecretRef } from '../src/shared/secret-refs'
 import { UpdateService, packageKind } from './updater'
 import { migrateLegacyUserData } from './migrate-legacy-data'
 import { WindowManager } from './window-manager'
@@ -49,9 +50,18 @@ import { decideTldrRun } from '../src/shared/tldr-run'
 import { isTldrPlatform } from '../src/shared/tldr'
 import { CloudService } from './cloud/cloud-service'
 import { SyncService } from './cloud/sync-service'
+import { VaultService } from './cloud/vault-service'
+import { syncPasswords, type PasswordSyncResult } from './cloud/password-sync'
 import { SftpService } from './sftp/sftp-service'
 import { PasswordStore } from './password-store'
+import { randomUUID } from 'crypto'
 import type { SftpQueueState } from '../src/shared/sftp'
+import {
+  QUICK_ID_PREFIX,
+  QuickConnectSchema,
+  formatQuickTarget,
+  isQuickProfileId,
+} from '../src/shared/quick-connect'
 import {
   CloudSettingsSchema,
   CLOUD_DEFAULT_BASE_URL,
@@ -86,6 +96,10 @@ class SmartcomRevisitedApp {
   private sshManager!: SSHManager
   /** Password manager: named secrets used by reference, `{{secret:NAME}}`. */
   private passwords!: PasswordStore
+  /** SmartCom Cloud vault (1.8.3): per-user, client-side encrypted password sync. */
+  private vault!: VaultService
+  private lastPasswordSync: { at: string; result?: PasswordSyncResult; error?: string } | null = null
+  private passwordSyncRunning: Promise<PasswordSyncResult> | null = null
   private windows!: WindowManager
   private assistant!: Assistant
   private tldr!: TldrService
@@ -217,6 +231,10 @@ class SmartcomRevisitedApp {
       this.windows.broadcast('macro-confirm-request', { sessionId, ...(payload as object) })
     })
 
+    this.sshManager.on('session-title-changed', (sessionId: string, title: string | null) => {
+      this.windows.broadcast('session-title-changed', { sessionId, title })
+    })
+
     this.sshManager.on('session-ready', (sessionId: string) => {
       void this.runStartupMacro(sessionId)
     })
@@ -323,11 +341,99 @@ class SmartcomRevisitedApp {
       this.windows.broadcast('cloud-sync-status', status)
     })
 
+    this.vault = new VaultService({
+      request: (method, path, body) => this.cloud.requestJson(method, path, body),
+      log: (event, detail) => console.log(`[vault] ${event}`, detail ?? ''),
+    })
+
     void this.cloud.initialize().catch((error) => {
       console.error('[cloud] initialize failed', error)
     })
 
     this.scheduleSync()
+  }
+
+  // ---------------------------------------------------- password cloud sync
+
+  private passwordSyncStatePath() {
+    return join(app.getPath('userData'), 'passwords-sync.json')
+  }
+
+  private readSyncedPasswordNames(): string[] {
+    try {
+      const parsed = JSON.parse(readFileSync(this.passwordSyncStatePath(), 'utf8'))
+      return Array.isArray(parsed?.synced) ? parsed.synced.filter((n: unknown) => typeof n === 'string') : []
+    } catch {
+      return []
+    }
+  }
+
+  /** What the password manager's Cloud panel draws. Never a value. */
+  private async passwordCloudStatus() {
+    const cloud = this.cloud.getState()
+    const vault = this.vault.getStatus()
+    let recovery = null
+    if (vault.unlocked) {
+      try {
+        recovery = await this.vault.recoveryStatus()
+      } catch {
+        recovery = null
+      }
+    }
+    return { cloud, vault, recovery, lastSync: this.lastPasswordSync }
+  }
+
+  /**
+   * Syncs password-manager entries through the unlocked vault. Single-flight:
+   * a save during a sync waits for it rather than racing it.
+   */
+  private async syncPasswordsNow(): Promise<PasswordSyncResult> {
+    if (this.passwordSyncRunning) return this.passwordSyncRunning
+    if (!this.vault.isUnlocked()) throw new Error('Unlock the cloud vault to sync passwords.')
+
+    this.passwordSyncRunning = (async () => {
+      try {
+        await this.vault.reload()
+        const result = await syncPasswords({
+          listLocal: () => this.passwords.list(),
+          localValue: async (name) => (await this.passwords.values([name]))[name] ?? null,
+          importLocal: async (entry, password) => {
+            await this.passwords.importEntry(entry, password)
+          },
+          removeLocal: async (name) => {
+            await this.passwords.remove(name)
+          },
+          listRemote: () => this.vault.listAllItems(),
+          readRemote: (itemId) => this.vault.read(itemId),
+          putRemote: (itemId, label, payload) => this.vault.put(itemId, label, payload),
+          removeRemote: (itemId) => this.vault.remove(itemId),
+          getSyncedNames: () => this.readSyncedPasswordNames(),
+          setSyncedNames: (names) => {
+            const path = this.passwordSyncStatePath()
+            writeFileSync(`${path}.tmp`, JSON.stringify({ synced: names }, null, 2), { mode: 0o600 })
+            renameSync(`${path}.tmp`, path)
+          },
+        })
+        this.lastPasswordSync = { at: new Date().toISOString(), result }
+        return result
+      } catch (error) {
+        this.lastPasswordSync = {
+          at: new Date().toISOString(),
+          error: error instanceof Error ? error.message : String(error),
+        }
+        throw error
+      } finally {
+        this.passwordSyncRunning = null
+      }
+    })()
+
+    return this.passwordSyncRunning
+  }
+
+  /** After a local save/delete: push it if the vault is open; never fail the save. */
+  private syncPasswordsSoon() {
+    if (!this.vault?.isUnlocked()) return
+    void this.syncPasswordsNow().catch((error) => console.error('[vault] password sync failed', error))
   }
 
   /**
@@ -717,6 +823,19 @@ class SmartcomRevisitedApp {
   }
 
   private logAudit(entry: Omit<AuditLog, 'id' | 'timestamp'>) {
+    // A Quick Connect session's `quick:` id names no saved connection, and
+    // `audit_logs.profile_id` is a foreign key to one — so it is recorded with
+    // no profile and a label saying what it was.
+    if (isQuickProfileId(entry.profileId)) {
+      const profile = this.sshManager.getSession(entry.sessionId)?.profile
+      entry = {
+        ...entry,
+        profileId: undefined,
+        profileLabel:
+          entry.profileLabel ??
+          (profile ? `quick: ${formatQuickTarget(profile)}` : 'quick connect'),
+      }
+    }
     try {
       this.db.logAudit(entry)
     } catch (error) {
@@ -991,6 +1110,27 @@ class SmartcomRevisitedApp {
             const settings = this.db.getAllSettings()
             const sessionId = await this.sshManager.createSession(profile, {
               autoLog: settings.autoStartSessionLog ?? false,
+            })
+            return { success: true, data: { sessionId } }
+          }
+
+          case 'sessions:open-quick': {
+            // A one-off SSH session: nothing is saved — not the connection,
+            // not the password. The profile only lives on the session.
+            const { secret, ...spec } = QuickConnectSchema.parse(request.data)
+            const profile = ProfileSchema.parse({
+              ...spec,
+              id: `${QUICK_ID_PREFIX}${randomUUID()}`,
+              name: formatQuickTarget(spec),
+              transport: 'ssh',
+              keyId: spec.authMethod === 'key' ? spec.keyId : undefined,
+              keyPath: spec.authMethod === 'key' && !spec.keyId ? spec.keyPath : undefined,
+            })
+
+            const settings = this.db.getAllSettings()
+            const sessionId = await this.sshManager.createSession(profile, {
+              autoLog: settings.autoStartSessionLog ?? false,
+              transientSecret: secret,
             })
             return { success: true, data: { sessionId } }
           }
@@ -1812,11 +1952,75 @@ class SmartcomRevisitedApp {
 
           case 'passwords:save': {
             const entry = await this.passwords.save(request.data)
+            this.syncPasswordsSoon()
             return { success: true, data: entry }
           }
 
-          case 'passwords:delete':
-            return { success: true, data: { removed: await this.passwords.remove(request.data.name) } }
+          case 'passwords:delete': {
+            const removed = await this.passwords.remove(request.data.name)
+            this.syncPasswordsSoon()
+            return { success: true, data: { removed } }
+          }
+
+          // ----------------------------------------- cloud vault (1.8.3)
+          // Passphrases and recovery codes come in; no secret value goes out.
+          case 'vault:status':
+            if (this.cloud.canReachServer() && this.vault.getStatus().exists === null) {
+              try {
+                await this.vault.check()
+              } catch {
+                // Reported through the cloud state's error.
+              }
+            }
+            return { success: true, data: await this.passwordCloudStatus() }
+
+          case 'vault:create':
+            await this.vault.create(request.data.passphrase)
+            // A failed first sync is shown in the panel; the vault action itself succeeded.
+            await this.syncPasswordsNow().catch(() => undefined)
+            return { success: true, data: await this.passwordCloudStatus() }
+
+          case 'vault:unlock':
+            await this.vault.unlock(request.data.passphrase)
+            // A failed first sync is shown in the panel; the vault action itself succeeded.
+            await this.syncPasswordsNow().catch(() => undefined)
+            return { success: true, data: await this.passwordCloudStatus() }
+
+          case 'vault:lock':
+            this.vault.lock()
+            return { success: true, data: await this.passwordCloudStatus() }
+
+          case 'vault:change-passphrase':
+            await this.vault.changePassphrase(request.data.current, request.data.next)
+            return { success: true, data: await this.passwordCloudStatus() }
+
+          case 'vault:recovery-start':
+            await this.vault.startRecovery()
+            return { success: true, data: { sent: true } }
+
+          case 'vault:recovery-complete':
+            await this.vault.completeRecovery(
+              request.data.emailCode,
+              request.data.totp,
+              request.data.newPassphrase
+            )
+            // A failed first sync is shown in the panel; the vault action itself succeeded.
+            await this.syncPasswordsNow().catch(() => undefined)
+            return { success: true, data: await this.passwordCloudStatus() }
+
+          case 'passwords:sync':
+            await this.syncPasswordsNow()
+            return { success: true, data: await this.passwordCloudStatus() }
+
+          case 'passwords:profile-ref': {
+            // Answers only "which entry", so the connection form can show the
+            // pick. The stored text stays in this process.
+            const stored = await keytar.getPassword(
+              VAULT_SERVICE,
+              `${request.data.profileId}:password`
+            )
+            return { success: true, data: { name: singleSecretRef(stored) } }
+          }
 
           // ---------------------------------------------------------- dialogs
           case 'dialog:pick-directory': {
@@ -2092,6 +2296,8 @@ class SmartcomRevisitedApp {
           }
 
           case 'cloud:sign-out':
+            // The vault key belongs to the account being signed out of.
+            this.vault.lock()
             return { success: true, data: await this.cloud.signOut(request.data.everywhere) }
 
           case 'cloud:refresh':

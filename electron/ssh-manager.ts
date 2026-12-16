@@ -27,10 +27,12 @@ import { randomBytes } from 'crypto'
 import { createWriteStream, mkdirSync, type WriteStream } from 'fs'
 import { dirname, join } from 'path'
 import { keytar } from './keychain'
+import { isQuickProfileId } from '../src/shared/quick-connect'
 import type { Macro, MacroStep, Profile, Session } from '../src/shared/types'
 import { VAULT_SERVICE } from '../src/shared/constants'
 import { preparePaste, trackBracketedPaste } from '../src/shared/paste'
 import { interpolate, resolveFields } from '../src/shared/types'
+import { normalizeSessionTitle } from '../src/shared/session-title'
 import { builtinVariables } from '../src/shared/builtin-vars'
 import { resolveProfileField, resolveProfileVars } from '../src/shared/profile-vars'
 import { referencedSecrets, resolveSecretRefs } from '../src/shared/secret-refs'
@@ -158,6 +160,11 @@ export interface SSHSession extends EventEmitter {
   lastActivity: Date
   createdAt: Date
   error?: string
+  /**
+   * Tab title set by a "Set title" button step, for this open session only;
+   * the profile keeps its name. Undefined shows the profile name.
+   */
+  title?: string
   /** Rolling ANSI-stripped transcript, for assistant context. */
   transcript: string
   /**
@@ -794,7 +801,18 @@ export class SSHManager extends EventEmitter {
   }
 
   /** Routes to the right transport. Everything downstream is identical. */
-  async createSession(stored: Profile, options: { autoLog?: boolean } = {}): Promise<string> {
+  async createSession(
+    stored: Profile,
+    options: {
+      autoLog?: boolean
+      /**
+       * Quick Connect only: the password (or key passphrase) typed into the
+       * dialog. Used for this connect and dropped — never written to the
+       * keychain, never kept on the session. See `src/shared/quick-connect.ts`.
+       */
+      transientSecret?: string
+    } = {}
+  ): Promise<string> {
     // Substituted once, here, before anything branches on transport. Every
     // consumer downstream — the tab title, the session log header, the audit
     // row, the `{{SESSION_HOST}}` built-in — reads `session.profile`, so
@@ -1047,7 +1065,7 @@ export class SSHManager extends EventEmitter {
 
   private async createSshSession(
     profile: Profile,
-    options: { autoLog?: boolean } = {}
+    options: { autoLog?: boolean; transientSecret?: string } = {}
   ): Promise<string> {
     const sessionId = uuidv4()
     const client = new Client()
@@ -1068,7 +1086,7 @@ export class SSHManager extends EventEmitter {
     this.sessions.set(sessionId, session)
 
     try {
-      const connectConfig = await this.buildConnectConfig(profile)
+      const connectConfig = await this.buildConnectConfig(profile, options.transientSecret)
 
       client.on('ready', () => {
         session.status = 'connected'
@@ -1159,7 +1177,19 @@ export class SSHManager extends EventEmitter {
     return sessionId
   }
 
-  private async buildConnectConfig(profile: Profile): Promise<ConnectConfig> {
+  private async buildConnectConfig(
+    profile: Profile,
+    transientSecret?: string
+  ): Promise<ConnectConfig> {
+    // A Quick Connect session has no saved row and no keychain entry: its
+    // secret, if any, came with the request. Never fall back to the keychain
+    // for a `quick:` id — a stale entry under that name must not be sent.
+    const quick = isQuickProfileId(profile.id)
+    const storedSecret = async (suffix: 'password' | 'passphrase') =>
+      quick
+        ? transientSecret || null
+        : await keytar.getPassword(VAULT_SERVICE, `${profile.id}:${suffix}`)
+
     const config: ConnectConfig = {
       host: profile.host,
       port: profile.port,
@@ -1168,7 +1198,7 @@ export class SSHManager extends EventEmitter {
     }
 
     if (profile.authMethod === 'password') {
-      const password = await keytar.getPassword(VAULT_SERVICE, `${profile.id}:password`)
+      const password = await storedSecret('password')
       if (password) {
         // Resolved here rather than in `createSession` with the other fields
         // because the password is not on the profile — it is in the OS
@@ -1201,7 +1231,7 @@ export class SSHManager extends EventEmitter {
         } catch (error) {
           throw new Error(`Failed to read private key: ${error}`)
         }
-        const passphrase = await keytar.getPassword(VAULT_SERVICE, `${profile.id}:passphrase`)
+        const passphrase = await storedSecret('passphrase')
         if (passphrase) {
           config.passphrase = await this.resolveSecrets(passphrase, 'Key passphrase')
         }
@@ -1505,6 +1535,7 @@ export class SSHManager extends EventEmitter {
       // possible without going back to the profile — which may have been
       // edited or deleted since this session was opened.
       transport: session.profile.transport,
+      title: session.title,
     }))
   }
 
@@ -2039,6 +2070,15 @@ export class SSHManager extends EventEmitter {
 
           await this.runNestedSteps(session, step.thenSteps ?? [], variables, stack, commands)
         }
+        return
+      }
+
+      case 'setTitle': {
+        if (step.delayMs) await this.sleep(step.delayMs)
+        // Window-side only: nothing is typed into the shell. Every window is
+        // told, so a detached pane's tab changes too.
+        session.title = normalizeSessionTitle(interpolate(step.title || '', variables))
+        this.emit('session-title-changed', session.id, session.title ?? null)
         return
       }
 

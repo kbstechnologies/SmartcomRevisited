@@ -52,7 +52,7 @@ export interface SyncServiceOptions {
   post: <T>(
     path: string,
     body: unknown
-  ) => Promise<{ status: number; body: T | null } | null>
+  ) => Promise<{ status: number; body: T | null; message?: string } | null>
   /** Whether a request could be attempted at all. */
   canReach: () => boolean
   /** Whether the account is entitled and the user has sync switched on. */
@@ -210,8 +210,10 @@ export class SyncService extends EventEmitter {
       const response = result?.body
 
       if (!response) {
-        // Offline, unentitled, or refused. `CloudService` has recorded why.
-        throw new Error('Could not upload changes.')
+        // Offline, unentitled, or refused. Show the server's own reason (for
+        // example "confirm your email") rather than a generic failure, which
+        // is what made "sync does nothing" impossible to diagnose.
+        throw new Error(result?.message ?? 'Could not upload changes.')
       }
 
       this.rememberWorkspace(response.workspace)
@@ -260,7 +262,7 @@ export class SyncService extends EventEmitter {
 
       const response = result?.body
 
-      if (!response) throw new Error('Could not download changes.')
+      if (!response) throw new Error(result?.message ?? 'Could not download changes.')
 
       const resolvedId = this.rememberWorkspace(response.workspace) ?? workspaceId
 

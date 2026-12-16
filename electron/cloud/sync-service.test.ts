@@ -60,7 +60,7 @@ describe('SyncService', () => {
         // The transport reports a status alongside the body. A bare object in
         // a test's queue means 200; `{ __status: n }` means a refusal.
         if (typeof next?.__status === 'number') {
-          return { status: next.__status, body: null }
+          return { status: next.__status, body: null, message: next.__message }
         }
 
         // The real server always names the workspace it acted on, including
@@ -236,6 +236,21 @@ describe('SyncService', () => {
     expect(status.lastError).toBeTruthy()
     expect(dirty).toHaveLength(1)
     expect(marked).toHaveLength(0)
+  })
+
+  it("shows the server's reason when an upload is refused", async () => {
+    dirty = [change()]
+    respond('/api/v1/sync/push', {
+      __status: 402,
+      __message: 'Confirm your email address on smartcomrevisited.com to start syncing.',
+    })
+
+    const status = await build().syncNow()
+
+    expect(status.lastError).toBe(
+      'Confirm your email address on smartcomrevisited.com to start syncing.'
+    )
+    expect(dirty).toHaveLength(1)
   })
 
   it('steps over one unapplicable object rather than stalling behind it', async () => {

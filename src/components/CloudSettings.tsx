@@ -181,10 +181,6 @@ export default function CloudSettings({ values, onChange }: CloudSettingsProps) 
             SSH key passphrases go — and never in a settings file or the database.
           </li>
           <li>Passwords are sent to the server and never written to this machine.</li>
-          <li>
-            Payment details never touch Smartcom. Subscribing opens your browser on the payment
-            provider&apos;s own page.
-          </li>
         </ul>
       </div>
     </div>

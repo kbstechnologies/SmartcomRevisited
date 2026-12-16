@@ -2,6 +2,7 @@ import { EventEmitter } from 'events'
 import {
   changePassphrase,
   createVault,
+  escrowMasterKey,
   openSecret,
   sealSecret,
   unlockVault,
@@ -42,6 +43,16 @@ export interface VaultStatus {
   unlocked: boolean
   itemCount: number
   lastError: string | null
+}
+
+/** Whether a forgotten passphrase can be recovered (1.8.3). */
+export interface VaultRecoveryStatus {
+  /** The server has an escrow key configured. */
+  available: boolean
+  /** This vault has an escrow copy under the server's current key. */
+  escrowed: boolean
+  /** Two-factor is on, which recovery needs. */
+  mfaEnabled: boolean
 }
 
 interface RemoteItem {
@@ -137,6 +148,7 @@ export class VaultService extends EventEmitter {
     this.masterKey = masterKey
     this.exists = true
     this.lastError = null
+    await this.ensureEscrow()
     this.emitStatus()
 
     return this.getStatus()
@@ -162,6 +174,88 @@ export class VaultService extends EventEmitter {
     this.exists = true
     this.lastError = null
 
+    await this.refreshItems()
+    // A vault made before recovery existed, or before the server's escrow key
+    // was rotated, gets its recovery copy the first time it is opened.
+    await this.ensureEscrow()
+    this.emitStatus()
+
+    return this.getStatus()
+  }
+
+  // -------------------------------------------------------------- recovery
+
+  async recoveryStatus(): Promise<VaultRecoveryStatus | null> {
+    return this.options.request<VaultRecoveryStatus>('GET', '/api/v1/vault/recovery')
+  }
+
+  /**
+   * Stores a recovery copy of the master key, encrypted to the server's escrow
+   * key, if the server offers recovery and this vault has no current copy.
+   * Never fatal: a vault without recovery still works, and the status says so.
+   */
+  async ensureEscrow(): Promise<boolean> {
+    if (this.masterKey === null) return false
+
+    try {
+      const status = await this.recoveryStatus()
+      if (!status?.available) return false
+      if (status.escrowed) return true
+
+      const published = await this.options.request<{
+        available: boolean
+        keyId?: string
+        publicKey?: string
+      }>('GET', '/api/v1/vault/recovery/key')
+
+      if (!published?.available || !published.keyId || !published.publicKey) return false
+
+      const ciphertext = escrowMasterKey(this.masterKey, published.publicKey)
+      const stored = await this.options.request('PUT', '/api/v1/vault/recovery/escrow', {
+        escrow: { keyId: published.keyId, ciphertext },
+      })
+
+      return stored !== null
+    } catch (error) {
+      this.log('vault-escrow-failed', { error: error instanceof Error ? error.message : String(error) })
+      return false
+    }
+  }
+
+  /** Step 1 of recovery: the server emails a one-time code. */
+  async startRecovery(): Promise<void> {
+    const sent = await this.options.request<{ sent: boolean }>('POST', '/api/v1/vault/recovery/start', {})
+    if (!sent?.sent) throw new Error('Could not start recovery.')
+  }
+
+  /**
+   * Step 2: the emailed code AND an authenticator code release the master key,
+   * which is re-wrapped under the new passphrase right here. The secrets are
+   * untouched (the master key does not change), so everything stays readable.
+   */
+  async completeRecovery(emailCode: string, totp: string, newPassphrase: string): Promise<VaultStatus> {
+    const released = await this.options.request<{ masterKey: string }>(
+      'POST',
+      '/api/v1/vault/recovery/complete',
+      { emailCode, totp }
+    )
+
+    if (!released?.masterKey) throw new Error('Recovery was refused.')
+
+    const masterKey = Buffer.from(released.masterKey, 'base64')
+    if (masterKey.length !== 32) throw new Error('The recovered key is not valid.')
+
+    const rewrapped = await changePassphrase(masterKey, newPassphrase)
+    const stored = await this.options.request('PUT', '/api/v1/vault/key', { key: rewrapped })
+
+    if (stored === null) {
+      masterKey.fill(0)
+      throw new Error('Recovered, but the new passphrase could not be saved. Try recovery again.')
+    }
+
+    this.masterKey = masterKey
+    this.exists = true
+    this.lastError = null
     await this.refreshItems()
     this.emitStatus()
 
@@ -206,6 +300,25 @@ export class VaultService extends EventEmitter {
     return this.items
       .filter((item) => item.deletedAt === null)
       .map((item) => ({ id: item.id, label: item.label }))
+  }
+
+  /**
+   * Every item including tombstones, for a sync that must propagate deletes.
+   * Labels and ids only; reading a secret is still `read`.
+   */
+  listAllItems(): Array<{ id: string; label: string | null; deletedAt: string | null }> {
+    return this.items.map((item) => ({ id: item.id, label: item.label, deletedAt: item.deletedAt }))
+  }
+
+  /** Re-reads the item list from the server (the vault must be unlocked). */
+  async reload(): Promise<void> {
+    this.requireUnlocked()
+    await this.refreshItems()
+    this.emitStatus()
+  }
+
+  isUnlocked(): boolean {
+    return this.masterKey !== null
   }
 
   async put(itemId: string, label: string, secret: string): Promise<void> {

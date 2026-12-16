@@ -25,6 +25,55 @@ import type { GlobalVar, GlobalVarProblem } from '@shared/global-vars'
 import type { TldrCacheStatus, TldrPage, TldrPlatform, TldrSearchResult } from '@shared/tldr'
 import type { CloudDevice, CloudState, SyncStatus } from '@shared/cloud'
 import type { SftpListing, SftpQueueState } from '@shared/sftp'
+import { parseQuickTarget, type QuickConnectSpec } from '@shared/quick-connect'
+import {
+  LEGACY_QUICK_RECENT_KEY,
+  RECENT_CONNECTIONS_KEY,
+  fromLegacyQuick,
+  parseRecent,
+  recordRecent,
+  removeRecent,
+  savedEntry,
+  type RecentConnection,
+  type RecentQuick,
+} from '@shared/recent-connections'
+
+/**
+ * Reads the recent list, folding in the strings the first Quick Connect build
+ * kept under its own key. Storage can be missing or throw; the list is only a
+ * convenience, so any failure is an empty list.
+ */
+function loadRecentConnections(): RecentConnection[] {
+  try {
+    let list = parseRecent(JSON.parse(localStorage.getItem(RECENT_CONNECTIONS_KEY) ?? '[]'))
+    const legacy = localStorage.getItem(LEGACY_QUICK_RECENT_KEY)
+    if (legacy) {
+      for (const entry of fromLegacyQuick(JSON.parse(legacy), parseQuickTarget).reverse()) {
+        if (!list.some((item) => item.kind === 'quick' && item.host === entry.host && item.username === entry.username && item.port === entry.port)) {
+          list = [...list, entry]
+        }
+      }
+      list = parseRecent(list)
+      // Moved over once; the old key is not read again.
+      saveRecentConnections(list)
+      localStorage.removeItem(LEGACY_QUICK_RECENT_KEY)
+    }
+    return list
+  } catch {
+    return []
+  }
+}
+
+function saveRecentConnections(list: RecentConnection[]) {
+  try {
+    localStorage.setItem(RECENT_CONNECTIONS_KEY, JSON.stringify(list))
+  } catch {
+    // Storage can be unavailable; the list just will not survive a restart.
+  }
+}
+
+/** What the Quick Connect dialog opens with, from a recent entry. Never a secret. */
+export type QuickConnectPrefill = Omit<RecentQuick, 'kind' | 'at'>
 
 /** A macro in flight, as reported by the main process. */
 export interface RunningMacro {
@@ -74,6 +123,7 @@ export type AppDialog =
   | 'globals'
   | 'passwords'
   | 'cloud'
+  | 'quick-connect'
   | null
 
 /**
@@ -464,6 +514,19 @@ interface AppStore {
 
   loadSessions: () => Promise<void>
   openSession: (profileId: string) => Promise<string>
+  /** A one-off SSH session; nothing is saved. See `@shared/quick-connect`. */
+  openQuickSession: (spec: QuickConnectSpec) => Promise<string>
+  /**
+   * Hosts opened lately, saved and quick, newest first. Stored in
+   * localStorage without any password. See `@shared/recent-connections`.
+   */
+  recentConnections: RecentConnection[]
+  rememberRecentConnection: (entry: RecentConnection) => void
+  forgetRecentConnection: (key: string) => void
+  clearRecentConnections: () => void
+  /** Fields the Quick Connect dialog starts with, set by a recent entry. */
+  quickConnectPrefill: QuickConnectPrefill | null
+  setQuickConnectPrefill: (prefill: QuickConnectPrefill | null) => void
   openSessions: (profileIds: string[]) => Promise<OpenSessionOutcome[]>
   /**
    * Closes a session. Refused when a macro is running unless `force` is set —
@@ -594,6 +657,8 @@ const useStore = create<AppStore>((set, get) => ({
   pendingForm: null,
   pendingConfirm: null,
   activeDialog: null,
+  recentConnections: loadRecentConnections(),
+  quickConnectPrefill: null,
   sessionPlacement: {},
   isDetachedWindow: false,
   scriptLibrary: { root: '', entries: [] },
@@ -1115,14 +1180,68 @@ const useStore = create<AppStore>((set, get) => ({
     await get().loadSessions()
     set({ activeSessionId: sessionId })
     announceActiveSession(sessionId)
+    const name = get().profiles.find((profile) => profile.id === profileId)?.name ?? profileId
+    const entry = savedEntry(profileId, name)
+    if (entry) get().rememberRecentConnection(entry)
     return sessionId
   },
+
+  openQuickSession: async (spec) => {
+    const { sessionId } = await invoke<{ sessionId: string }>('sessions:open-quick', spec)
+    await get().loadSessions()
+    set({ activeSessionId: sessionId })
+    announceActiveSession(sessionId)
+    // The target and how it signed in, never the secret itself.
+    const entry: RecentQuick = {
+      kind: 'quick',
+      host: spec.host.trim(),
+      port: spec.port ?? 22,
+      username: spec.username.trim(),
+      authMethod: spec.authMethod ?? 'password',
+      at: Date.now(),
+    }
+    if (spec.keyId) entry.keyId = spec.keyId
+    else if (spec.keyPath) entry.keyPath = spec.keyPath
+    get().rememberRecentConnection(entry)
+    return sessionId
+  },
+
+  rememberRecentConnection: (entry) => {
+    const recentConnections = recordRecent(get().recentConnections, entry)
+    set({ recentConnections })
+    saveRecentConnections(recentConnections)
+  },
+
+  forgetRecentConnection: (key) => {
+    const recentConnections = removeRecent(get().recentConnections, key)
+    set({ recentConnections })
+    saveRecentConnections(recentConnections)
+  },
+
+  clearRecentConnections: () => {
+    set({ recentConnections: [] })
+    saveRecentConnections([])
+    try {
+      localStorage.removeItem(LEGACY_QUICK_RECENT_KEY)
+    } catch {
+      // Nothing to clear.
+    }
+  },
+
+  setQuickConnectPrefill: (quickConnectPrefill) => set({ quickConnectPrefill }),
 
   openSessions: async (profileIds) => {
     const { opened } = await invoke<{ opened: OpenSessionOutcome[] }>('sessions:open-many', {
       profileIds,
     })
     await get().loadSessions()
+
+    // Recorded in reverse, so the first host picked ends up at the top of Recent.
+    for (const outcome of [...opened].reverse()) {
+      if (!outcome.sessionId) continue
+      const entry = savedEntry(outcome.profileId, outcome.profileName ?? outcome.profileId)
+      if (entry) get().rememberRecentConnection(entry)
+    }
 
     const firstOpened = opened.find((entry) => entry.sessionId)
     if (firstOpened?.sessionId) {
