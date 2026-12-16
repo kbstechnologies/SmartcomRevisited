@@ -310,6 +310,12 @@ export const IpcRequestSchema = z.discriminatedUnion('channel', [
     }),
   }),
   z.object({ channel: z.literal('passwords:delete'), data: z.object({ name: z.string() }) }),
+  // Which password-manager entry a saved connection uses, by name only (null
+  // when its password is typed text). Never returns the stored value.
+  z.object({
+    channel: z.literal('passwords:profile-ref'),
+    data: z.object({ profileId: z.string().min(1) }),
+  }),
 
   // SSH keys
   z.object({ channel: z.literal('keys:list'), data: z.any().optional() }),

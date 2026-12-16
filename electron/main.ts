@@ -35,6 +35,7 @@ import {
   interpolate,
 } from '../src/shared/types'
 import { APP_NAME, REPOSITORY_URL, VAULT_SERVICE } from '../src/shared/constants'
+import { singleSecretRef } from '../src/shared/secret-refs'
 import { UpdateService, packageKind } from './updater'
 import { migrateLegacyUserData } from './migrate-legacy-data'
 import { WindowManager } from './window-manager'
@@ -1817,6 +1818,16 @@ class SmartcomRevisitedApp {
 
           case 'passwords:delete':
             return { success: true, data: { removed: await this.passwords.remove(request.data.name) } }
+
+          case 'passwords:profile-ref': {
+            // Answers only "which entry", so the connection form can show the
+            // pick. The stored text stays in this process.
+            const stored = await keytar.getPassword(
+              VAULT_SERVICE,
+              `${request.data.profileId}:password`
+            )
+            return { success: true, data: { name: singleSecretRef(stored) } }
+          }
 
           // ---------------------------------------------------------- dialogs
           case 'dialog:pick-directory': {

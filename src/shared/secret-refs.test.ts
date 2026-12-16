@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
+  singleSecretRef,
   MissingSecretError,
   isValidSecretName,
   maskSecretValues,
@@ -59,5 +60,21 @@ describe('maskSecretValues', () => {
 
   it('leaves very short values alone', () => {
     expect(maskSecretValues('a b c', { A: 'a' })).toBe('a b c')
+  })
+})
+
+describe('singleSecretRef', () => {
+  it('returns the name when the text is exactly one reference', () => {
+    expect(singleSecretRef('{{secret:CORE_ADMIN}}')).toBe('CORE_ADMIN')
+    expect(singleSecretRef('  {{ secret:core.admin-2 }} ')).toBe('core.admin-2')
+  })
+  it('returns null for typed passwords, mixed text and several references', () => {
+    expect(singleSecretRef('hunter2')).toBeNull()
+    expect(singleSecretRef('x{{secret:A}}')).toBeNull()
+    expect(singleSecretRef('{{secret:A}}{{secret:B}}')).toBeNull()
+    expect(singleSecretRef('{{NAME}}')).toBeNull()
+    expect(singleSecretRef('')).toBeNull()
+    expect(singleSecretRef(null)).toBeNull()
+    expect(singleSecretRef(undefined)).toBeNull()
   })
 })

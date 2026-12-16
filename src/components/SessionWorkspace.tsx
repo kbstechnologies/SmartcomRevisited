@@ -16,6 +16,7 @@ import { useStore } from '../store/useStore'
 import Terminal from './Terminal'
 import ProfileSelector from './ProfileSelector'
 import TldrIndicator from './TldrIndicator'
+import RecordButton from './RecordButton'
 import SessionTabMenu from './SessionTabMenu'
 import DownloadFileDialog from './DownloadFileDialog'
 import SftpExplorer from './SftpExplorer'
@@ -315,6 +316,13 @@ export default function SessionWorkspace() {
           <SignalIcon className="w-3.5 h-3.5" />
           Broadcast
         </button>
+
+        {/* Record a button from what is typed into the terminal in front. */}
+        {!isDetached && (
+          <RecordButton
+            sessionId={visiblePaneId && !isSftpPaneId(visiblePaneId) ? visiblePaneId : null}
+          />
+        )}
 
         <div className="flex-1" />
 

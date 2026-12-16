@@ -41,6 +41,16 @@ export function secretRef(name: string): string {
   return `{{secret:${name}}}`
 }
 
+/**
+ * The entry name when `text` is nothing but one reference (surrounding spaces
+ * allowed), else null. This is how a connection's password box is shown as a
+ * pick from the password-manager list rather than as typed text.
+ */
+export function singleSecretRef(text: string | null | undefined): string | null {
+  const match = /^\s*\{\{\s*secret:([A-Za-z_][A-Za-z0-9_.-]{0,63})\s*\}\}\s*$/.exec(text ?? '')
+  return match ? match[1] : null
+}
+
 /** Entry names `text` refers to, in order of first appearance. */
 export function referencedSecrets(text: string): string[] {
   const found = new Set<string>()

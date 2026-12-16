@@ -11,7 +11,7 @@ import {
   resolveProfileField,
   type ProfileVarField,
 } from '@shared/profile-vars'
-import { referencedSecrets, secretRef } from '@shared/secret-refs'
+import { referencedSecrets, secretRef, singleSecretRef } from '@shared/secret-refs'
 import {
   COMMON_BAUD_RATES,
   SERIAL_FLOW_CONTROL,
@@ -153,6 +153,10 @@ export default function ProfileForm({ profile, onClose, onSave }: ProfileFormPro
   const [error, setError] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  /** Password-manager entries (names only), for the password drop-down. */
+  const [passwordEntries, setPasswordEntries] = useState<{ name: string; username?: string }[]>([])
+  /** The entry this saved connection already uses, if its password is one reference. */
+  const [storedPasswordRef, setStoredPasswordRef] = useState<string | null>(null)
 
   useEffect(() => {
     void loadSshKeys()
@@ -162,6 +166,28 @@ export default function ProfileForm({ profile, onClose, onSave }: ProfileFormPro
     // worth showing if it is current.
     void loadGlobalVars()
   }, [loadSshKeys, loadConnectionGroups, loadGlobalVars])
+
+  // The password drop-down lists the password-manager entries, like the
+  // managed-key drop-down lists keys. Names only: no value comes back here.
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      const list = await window.electronAPI.invoke<{ name: string; username?: string }[]>(
+        'passwords:list'
+      )
+      if (!cancelled && list.success) setPasswordEntries(list.data ?? [])
+      if (profile?.id) {
+        const ref = await window.electronAPI.invoke<{ name: string | null }>(
+          'passwords:profile-ref',
+          { profileId: profile.id }
+        )
+        if (!cancelled && ref.success) setStoredPasswordRef(ref.data?.name ?? null)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [profile?.id])
 
   /** `NAME` -> value, for the hints under Name, Host, Username and Password. */
   const globals = useMemo(() => {
@@ -643,33 +669,88 @@ export default function ProfileForm({ profile, onClose, onSave }: ProfileFormPro
                 </select>
               </div>
 
-              {form.authMethod === 'password' && (
-                <div>
-                  <label className={labelClass}>
-                    Password{' '}
-                    {profile?.id && <span className="text-gray-500">(blank keeps current)</span>}
-                  </label>
-                  <input
-                    type="password"
-                    value={form.password}
-                    onChange={(event) => update('password', event.target.value)}
-                    className={inputClass}
-                  />
-                  <VarHint field="password" value={form.password} globals={globals} secret />
-                  {referencedSecrets(form.password).length > 0 ? (
-                    <p className="mt-1 text-xs text-gray-400">
-                      Uses {referencedSecrets(form.password).map(secretRef).join(', ')} from the password
-                      manager (keychain), filled in at connect time.
-                    </p>
-                  ) : (
-                    !form.password && (
-                      <p className="mt-1 text-xs text-gray-500">
-                        Tip: type {'{{secret:NAME}}'} to use a saved entry from the password manager.
-                      </p>
-                    )
-                  )}
-                </div>
-              )}
+              {form.authMethod === 'password' && (() => {
+                // Picked entry: what the box holds now, else (blank box) what the
+                // saved connection already uses.
+                const typedRef = singleSecretRef(form.password)
+                const pickedRef = typedRef ?? (form.password ? null : storedPasswordRef)
+                const unknownRef =
+                  pickedRef !== null && !passwordEntries.some((e) => e.name === pickedRef)
+                return (
+                  <div className="space-y-2">
+                    {passwordEntries.length > 0 && (
+                      <div>
+                        <label className={labelClass}>Saved password</label>
+                        <select
+                          value={pickedRef ?? ''}
+                          onChange={(event) => {
+                            const name = event.target.value
+                            if (name) {
+                              update('password', secretRef(name))
+                            } else {
+                              // Back to typing. Clearing the box keeps an
+                              // existing connection's stored password until
+                              // something new is typed.
+                              update('password', '')
+                              setStoredPasswordRef(null)
+                            }
+                          }}
+                          className={inputClass}
+                        >
+                          <option value="">— type a password instead —</option>
+                          {unknownRef && (
+                            <option value={pickedRef!}>{pickedRef} (not in the password manager)</option>
+                          )}
+                          {passwordEntries.map((entry) => (
+                            <option key={entry.name} value={entry.name}>
+                              {entry.name}
+                              {entry.username ? ` (${entry.username})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                        {pickedRef && (
+                          <p className="mt-1 text-xs text-gray-400">
+                            Uses {pickedRef} from the password manager (keychain), filled in at
+                            connect time.
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {!pickedRef && (
+                      <div>
+                        <label className={labelClass}>
+                          Password{' '}
+                          {profile?.id && (
+                            <span className="text-gray-500">(blank keeps current)</span>
+                          )}
+                        </label>
+                        <input
+                          type="password"
+                          value={form.password}
+                          onChange={(event) => update('password', event.target.value)}
+                          className={inputClass}
+                        />
+                        <VarHint field="password" value={form.password} globals={globals} secret />
+                        {referencedSecrets(form.password).length > 0 ? (
+                          <p className="mt-1 text-xs text-gray-400">
+                            Uses {referencedSecrets(form.password).map(secretRef).join(', ')} from the
+                            password manager (keychain), filled in at connect time.
+                          </p>
+                        ) : (
+                          !form.password &&
+                          passwordEntries.length === 0 && (
+                            <p className="mt-1 text-xs text-gray-500">
+                              Tip: save a password in the password manager (lock icon) to pick it
+                              here.
+                            </p>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })()}
 
               {form.authMethod === 'key' && (
                 <>

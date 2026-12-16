@@ -6,6 +6,7 @@ import ScriptBuilder from './ScriptBuilder'
 import FieldEditor from './FieldEditor'
 import { ICON_NAMES, MACRO_COLORS, getMacroIcon, colorClasses } from '../lib/icons'
 import type { Macro } from '@shared/types'
+import { hasUnpickedSecret } from '../lib/buttonRecorder'
 
 interface MacroFormProps {
   macro?: Macro
@@ -46,6 +47,12 @@ export default function MacroForm({ macro, defaultSetId, onClose, onSaved }: Mac
     }
     if (!draft.setId) {
       setError('Choose a button set')
+      return
+    }
+    if (hasUnpickedSecret(draft.steps)) {
+      // A recorded password prompt: the typed value was never kept, so the
+      // operator has to say which saved password the button should send.
+      setError('Pick a saved password for each {{secret:?}} step — replace it with {{secret:NAME}}')
       return
     }
 

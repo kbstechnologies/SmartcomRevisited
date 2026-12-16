@@ -10,6 +10,7 @@ import { useStore } from '../store/useStore'
 import { contextMenuAction, shouldCopyOnSelect } from '../shared/terminal-mouse'
 import { primeSessionHistory, subscribeToSession } from '../lib/sessionStream'
 import { noteKeystrokes, noteOutput } from '../lib/commandLine'
+import { recordKeystrokes, recordOutput, registerScreenReader } from '../lib/buttonRecorder'
 
 interface TerminalProps {
   sessionId: string
@@ -197,6 +198,8 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
       // whether the far end is currently asking for a password, and holding
       // that answer back behind xterm's parser would be a frame late.
       noteOutput(sessionId, chunk)
+      // Record button: a no-op unless this session is being recorded.
+      recordOutput(sessionId, chunk)
       if (opened) xterm.write(chunk)
       else pending.push(chunk)
     }
@@ -209,12 +212,24 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
       // is a few string operations and cannot throw; if that ever stops being
       // true it belongs behind the send, not in front of it.
       noteKeystrokes(sessionId, data)
+      recordKeystrokes(sessionId, data)
 
       if (broadcastRef.current) {
         void broadcast(data)
       } else {
         void sendToSession(sessionId, data)
       }
+    })
+
+    // The last few lines on screen, for a recording started mid-session.
+    const unregisterScreen = registerScreenReader(sessionId, () => {
+      const buffer = xterm.buffer.active
+      const lines: string[] = []
+      const end = buffer.baseY + buffer.cursorY
+      for (let row = Math.max(0, end - 4); row <= end; row += 1) {
+        lines.push(buffer.getLine(row)?.translateToString(true) ?? '')
+      }
+      return lines.join('\n')
     })
 
     const resizeSub = xterm.onResize(({ cols, rows }) => {
@@ -417,6 +432,7 @@ export default function Terminal({ sessionId, isActive = true }: TerminalProps) 
       unsubscribe()
       detachViewportScroll()
       dataSub.dispose()
+      unregisterScreen()
       resizeSub.dispose()
       scrollSub.dispose()
       writeSub.dispose()
