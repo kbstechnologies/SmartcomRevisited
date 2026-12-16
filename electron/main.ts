@@ -2026,6 +2026,16 @@ class SmartcomRevisitedApp {
             return { success: true, data: { name: singleSecretRef(stored) } }
           }
 
+          case 'passwords:profile-ref': {
+            // Answers only "which entry", so the connection form can show the
+            // pick. The stored text stays in this process.
+            const stored = await keytar.getPassword(
+              VAULT_SERVICE,
+              `${request.data.profileId}:password`
+            )
+            return { success: true, data: { name: singleSecretRef(stored) } }
+          }
+
           // ---------------------------------------------------------- dialogs
           case 'dialog:pick-directory': {
             const result = await dialog.showOpenDialog(this.mainWindow!, {
