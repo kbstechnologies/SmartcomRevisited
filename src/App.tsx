@@ -6,8 +6,11 @@ import CommandPalette from './components/CommandPalette'
 import TldrCommandCenter from './components/TldrCommandCenter'
 import VariableForm from './components/VariableForm'
 import ConfirmStep from './components/ConfirmStep'
+import SignInPrompts from './components/SignInPrompts'
+import EditStatusNotice from './components/files/EditStatusNotice'
 import { startSessionStream } from './lib/sessionStream'
 import { startAssistantStream } from './lib/assistantStream'
+import { followServers } from './store/useServers'
 
 function App() {
   const isCommandPaletteOpen = useStore((state) => state.isCommandPaletteOpen)
@@ -86,6 +89,16 @@ function App() {
     // Same reasoning: an answer must keep streaming into the store while the
     // assistant panel is unmounted on the buttons tab.
     startAssistantStream()
+    return followServers()
+  }, [])
+
+  useEffect(() => {
+    const reload = () => {
+      void useStore.getState().loadProfiles()
+      void useStore.getState().loadConnectionGroups()
+    }
+    window.electronAPI.on('connections-changed', reload)
+    return () => window.electronAPI.off('connections-changed', reload)
   }, [])
 
   useEffect(() => {
@@ -254,6 +267,9 @@ function App() {
       {tldrSearchOpen && !isDetached && (
         <TldrCommandCenter onClose={() => setTldrSearchOpen(false)} />
       )}
+
+      {!isDetached && <SignInPrompts />}
+      {!isDetached && <EditStatusNotice />}
 
       {/* An `Ask for input` block reached mid-script */}
       {pendingForm && (

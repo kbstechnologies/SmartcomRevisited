@@ -1,11 +1,11 @@
-import { app, BrowserWindow, Menu, ipcMain, shell, dialog, clipboard } from 'electron'
+import { app, BrowserWindow, Menu, Notification, powerMonitor, ipcMain, shell, dialog, clipboard } from 'electron'
 import { basename, join } from 'path'
-import { hostname } from 'os'
+import { homedir, hostname } from 'os'
 import { writeFileSync, readFileSync, mkdirSync, statSync, renameSync } from 'fs'
 import { stat } from 'fs/promises'
 import { keytar, getKeychainManager } from './keychain'
 import { DatabaseManager } from './database'
-import { ENTER, SSHManager, buildScriptCommand, type RunningMacro } from './ssh-manager'
+import { ENTER, SSHManager, buildScriptCommand, isFinal, type RunningMacro } from './ssh-manager'
 import { detectLocalShells } from './local-shells'
 import { listLibrary, readScript } from './script-library'
 import {
@@ -25,7 +25,7 @@ import {
 import { importInstructions, toSecureCrtCsv } from '../src/shared/securecrt'
 import { defaultSessionPaths } from '../src/shared/securecrt-import'
 import { readSecureCrtStore } from './securecrt-store'
-import type { IpcResponse } from '../src/shared/ipc'
+import type { IpcRequest, IpcResponse } from '../src/shared/ipc'
 import { IpcRequestSchema } from '../src/shared/ipc'
 import type { AuditLog, Settings } from '../src/shared/types'
 import {
@@ -36,6 +36,7 @@ import {
 } from '../src/shared/types'
 import { APP_NAME, REPOSITORY_URL, VAULT_SERVICE } from '../src/shared/constants'
 import { singleSecretRef } from '../src/shared/secret-refs'
+import { resolveProfileVars } from '../src/shared/profile-vars'
 import { UpdateService, packageKind } from './updater'
 import { migrateLegacyUserData } from './migrate-legacy-data'
 import { WindowManager } from './window-manager'
@@ -51,7 +52,27 @@ import { isTldrPlatform } from '../src/shared/tldr'
 import { CloudService } from './cloud/cloud-service'
 import { SyncService } from './cloud/sync-service'
 import { LocalRunner } from './local-run'
+import { HostKeyStore, type HostKeyCheck } from './host-keys'
+import { AuthPrompts } from './auth-prompts'
+import { ConnectionPool, SignInBlockedError } from './connection-pool'
+import { FileService } from './files/file-service'
+import { openVsCode } from './vscode'
+import { Operations } from './operations'
+import { ApiAccess } from './api/api-access'
+import { AppLock } from './app-lock'
+import { Tunnels } from './tunnels'
+import { VsCodeRemote } from './vscode-remote'
+import { redact } from '../src/shared/redact'
+import { ProductionGuard } from './production-guard'
+import { probeDirect } from './monitor/monitor-service'
+import { FolderSyncSchema, type FolderSync, type SideRef } from '../src/shared/files'
+import { importSshConfig, readSshConfig } from './ssh-config'
+import { createAwsApi } from './aws/aws-api'
+import { importInstances } from './aws/aws-import'
+import { AwsService } from './aws/aws-service'
+import { AwsSso, createOidcApi } from './aws/aws-sso'
 import { planUpload } from './sftp/local-tree'
+import { makeLocalDirectories, planDownload } from './sftp/remote-tree'
 import { VaultService } from './cloud/vault-service'
 import { syncPasswords, type PasswordSyncResult } from './cloud/password-sync'
 import { SftpService } from './sftp/sftp-service'
@@ -110,6 +131,20 @@ class SmartcomRevisitedApp {
   private sync!: SyncService
   private syncTimer: NodeJS.Timeout | null = null
   private updates!: UpdateService
+  private hostKeys!: HostKeyStore
+  private authPrompts!: AuthPrompts
+  private pool!: ConnectionPool
+  private files!: FileService
+  private operations!: Operations
+  private guard!: ProductionGuard
+  private api!: ApiAccess
+  private lock!: AppLock
+  private lockReady: Promise<void> = Promise.resolve()
+  private tunnels!: Tunnels
+  private vscode!: VsCodeRemote
+  private aws!: AwsService
+  /** Host key questions are put one at a time, however many hosts are opening. */
+  private hostKeyQuestions: Promise<unknown> = Promise.resolve()
   private userMachine: string
   /** Set once the operator has agreed to quit with macros still running. */
   private quitConfirmed = false
@@ -165,6 +200,17 @@ class SmartcomRevisitedApp {
     this.sshManager.setLocalRunner(
       new LocalRunner(join(app.getPath('userData'), 'local-program-approvals.json'))
     )
+    this.hostKeys = new HostKeyStore(
+      join(app.getPath('userData'), 'host-keys.json'),
+      join(homedir(), '.ssh', 'known_hosts')
+    )
+    this.sshManager.setHostKeys(this.hostKeys, (check) => this.askAboutHostKey(check))
+    this.sshManager.setAutoReconnect(() => this.db.getAllSettings().autoReconnect ?? true)
+    this.sshManager.setKeepalive(() => {
+      const { enableKeepalive, keepaliveInterval } = this.db.getAllSettings()
+      return enableKeepalive === false ? 0 : (keepaliveInterval ?? 30) * 1000
+    })
+    this.setupSignIn()
     this.sshManager.configureLogging({
       directory: logDirectory,
       format: settings.sessionLogFormat ?? 'plain',
@@ -252,6 +298,9 @@ class SmartcomRevisitedApp {
     this.setupTldr()
     this.setupCloud()
     this.setupSftp()
+    this.setupFiles()
+    this.setupOperations()
+    this.setupAccess()
   }
 
   /**
@@ -634,6 +683,429 @@ class SmartcomRevisitedApp {
     return AiSettingsSchema.parse(stored ?? {})
   }
 
+  /** Sign-in questions, AWS, and the routes that need them. */
+  private setupSignIn() {
+    this.authPrompts = new AuthPrompts((question) => {
+      this.mainWindow?.webContents.send('auth-question', question)
+      if (question) this.mainWindow?.show()
+    })
+    this.sshManager.setAuthPrompt(this.authPrompts.ask)
+
+    const secrets = this.vaultSecrets
+    const awsDir = join(homedir(), '.aws')
+    this.aws = new AwsService({
+      api: createAwsApi(),
+      sso: new AwsSso({
+        secrets,
+        oidc: createOidcApi,
+        openBrowser: (url) => shell.openExternal(url),
+        onPrompt: (prompt) => this.mainWindow?.webContents.send('aws-sign-in', prompt),
+        cliCacheDir: join(awsDir, 'sso', 'cache'),
+      }),
+      secrets,
+      storePath: join(app.getPath('userData'), 'aws-profiles.json'),
+      awsDir,
+      askMfa: async (serial, profile) => {
+        const answers = await this.authPrompts.ask({
+          title: `AWS MFA code for ${profile}`,
+          message: serial,
+          prompts: [{ label: 'Six-digit code', secret: false }],
+        })
+        return answers?.[0] ?? null
+      },
+    })
+
+    this.sshManager.setRoutes({
+      getProfile: (id) => this.db.getProfile(id),
+      openSsm: (route, port, options) => this.aws.openChannel({ ...route, port }, options),
+    })
+  }
+
+  /** Background connections, and the file work that uses them. */
+  private setupFiles() {
+    this.pool = new ConnectionPool({
+      getProfile: (id) => this.db.getProfile(id),
+      open: (profile, options) => this.sshManager.openClient(profile, options),
+      live: (profile) => this.sshManager.liveClient(profile),
+      isFinal,
+      onConnected: (id) => this.operations.monitor.noteConnected(id),
+    })
+
+    const profileOf = (ref: SideRef) =>
+      ref.kind === 'session'
+        ? this.sshManager.getSession(ref.sessionId)?.profile
+        : ref.kind === 'profile'
+          ? this.db.getProfile(ref.profileId)
+          : undefined
+
+    this.files = new FileService({
+      withClient: async (ref, options, work) => {
+        if (ref.kind === 'profile') return this.pool.use(ref.profileId, options, work)
+        const session = this.sshManager.getSession(ref.sessionId)
+        if (session?.status !== 'connected' || !session.client) {
+          throw new Error('That session is not connected')
+        }
+        if (session.profile.transport !== 'ssh') throw new Error('Files need an SSH connection')
+        return work(session.client)
+      },
+      describe: (ref) => {
+        const profile = profileOf(ref)
+        return {
+          label: ref.kind === 'local' ? 'this computer' : (profile?.name ?? 'the server'),
+          production: profile?.details.environment === 'production',
+          profileId: profile?.id,
+        }
+      },
+      confirm: (question) => this.confirmAction(question),
+      audit: ({ ref, action, commands, error }) => {
+        const profile = profileOf(ref)
+        this.logAudit({
+          userMachine: this.userMachine,
+          sessionId: ref.kind === 'session' ? ref.sessionId : 'files',
+          profileId: profile?.id,
+          profileLabel: profile?.name ?? 'This computer',
+          macroName: action,
+          commands,
+          result: error ? 'error' : 'success',
+          stderrSnippet: error,
+        })
+      },
+      announce: (jobs) => this.windows.broadcast('file-jobs-changed', jobs),
+      onEditStatus: (status) => this.windows.broadcast('file-edit-status', status),
+      openExternally: (path) => openVsCode([path]),
+      tempDir: join(app.getPath('userData'), 'remote-edit'),
+    })
+  }
+
+  /** Asks before a change. Doing nothing is the default answer. */
+  private async confirmAction(
+    question: { message: string; detail: string; action: string },
+    signal?: AbortSignal
+  ) {
+    const options = {
+      signal,
+      type: 'warning' as const,
+      message: question.message,
+      detail: question.detail,
+      buttons: [question.action, 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    }
+    const { response } = this.mainWindow
+      ? await dialog.showMessageBox(this.mainWindow, options)
+      : await dialog.showMessageBox(options)
+    return response === 0
+  }
+
+  private auditAction(entry: {
+    profileId?: string
+    source?: string
+    action: string
+    commands: string[]
+    error?: string
+    output?: string
+  }) {
+    const { profileId, source, action, commands, error, output } = entry
+    const profile = profileId ? this.db.getProfile(profileId) : null
+    this.logAudit({
+      userMachine: this.userMachine,
+      sessionId: source ?? 'services',
+      profileId: profile ? profileId : undefined,
+      profileLabel: profile?.name ?? profileId ?? 'SmartCOM',
+      macroName: action,
+      commands,
+      result: error ? 'error' : 'success',
+      stdoutSnippet: output?.slice(0, 2000),
+      stderrSnippet: error?.slice(0, 2000),
+    })
+  }
+
+  private setupOperations() {
+    this.operations = new Operations({
+      store: this.db.monitoring,
+      automation: this.db.automation,
+      history: this.db.sessionHistory,
+      listGroups: () => this.db.listConnectionGroups(),
+      sync: (id, options) => this.runSavedSync(id, options),
+      pool: this.pool,
+      getProfile: (id) => this.db.getProfile(id),
+      listProfiles: () => this.db.listProfiles(),
+      probe: async (profile) => {
+        if ((profile.route?.kind ?? 'direct') === 'direct') return probeDirect(profile)
+        const started = performance.now()
+        const route = await this.sshManager.openRoute(profile, false)
+        route.close()
+        return performance.now() - started
+      },
+      isRefusal: (error) => isFinal(error) || error instanceof SignInBlockedError,
+      confirm: (question) => this.confirmAction(question),
+      audit: (entry) => this.auditAction(entry),
+      broadcast: (channel, data) => this.windows.broadcast(channel as never, data),
+      notify: (title, body) => {
+        if (!Notification.isSupported()) return
+        const notice = new Notification({ title, body })
+        notice.on('click', () => this.mainWindow?.show())
+        notice.show()
+      },
+      settings: {
+        get: (key) => this.db.getSetting(key as never),
+        set: (key, value) => this.db.setSetting(key as never, value),
+      },
+      secrets: this.vaultSecrets,
+    })
+    this.guard = new ProductionGuard(
+      (sessionId) => {
+        const profile = this.sshManager.getSession(sessionId)?.profile
+        // The saved connection decides: it may have been marked since.
+        const current = (profile?.id && this.db.getProfile(profile.id)) || profile
+        return current?.details.environment === 'production'
+          ? { sessionId, name: current.name }
+          : null
+      },
+      (question) => this.confirmAction(question)
+    )
+    const history = this.db.sessionHistory
+    this.sshManager.on('session-closed', (sessionId: string) => history.ended(sessionId))
+    this.sshManager.on('session-log-changed', (sessionId: string, path: string | null) => {
+      if (path) history.logged(sessionId, path)
+    })
+    this.sshManager.on('session-status', (sessionId: string, status: string, error?: string) => {
+      if (status === 'disconnected' || status === 'error') history.ended(sessionId, error)
+      if (status !== 'connected') return
+      const profile = this.sshManager.getSession(sessionId)?.profile
+      if (profile) {
+        history.started(sessionId, {
+          profileId: profile.id && this.db.getProfile(profile.id) ? profile.id : undefined,
+          name: profile.name,
+          address: profile.transport === 'ssh' ? `${profile.username}@${profile.host}` : profile.transport,
+        })
+        const log = this.sshManager.sessionLogPath(sessionId)
+        if (log) history.logged(sessionId, log)
+      }
+      const id = profile?.id
+      if (!id || !this.db.getProfile(id)) return
+      this.pool.unblock(id)
+      this.operations.monitor.noteConnected(id)
+    })
+    void this.operations.start()
+  }
+
+  /** The API, the lock, tunnels and VS Code: the ways in and out besides the windows. */
+  private setupAccess() {
+    const settings = {
+      get: <T>(key: string) => this.db.getSetting(key as never) as T | null,
+      set: (key: string, value: unknown) => this.db.setSetting(key as never, value),
+    }
+    this.lock = new AppLock({
+      secrets: this.vaultSecrets,
+      settings: { get: () => settings.get('appLock'), set: (value) => settings.set('appLock', value) },
+      onChange: (state) => this.windows.broadcast('lock-changed', state),
+    })
+    this.tunnels = new Tunnels({
+      read: () => settings.get('tunnels') ?? [],
+      write: (tunnels) => settings.set('tunnels', tunnels),
+      withClient: (id, work) => this.pool.use(id, { interactive: true }, work),
+      onChange: () => this.windows.broadcast('tunnels-changed', null),
+    })
+    this.vscode = new VsCodeRemote({
+      hostKeys: () => this.hostKeys.list(),
+      openRoute: (profile) => this.sshManager.openRoute(profile, true),
+      launch: openVsCode,
+      confirm: (question) => this.confirmAction(question),
+    })
+    this.api = new ApiAccess({
+      operations: this.operations,
+      pool: this.pool,
+      version: app.getVersion(),
+      settings,
+      listProfiles: () => this.db.listProfiles(),
+      listGroups: () => this.db.listConnectionGroups(),
+      sessions: () =>
+        this.sshManager
+          .listSessions()
+          .map(({ profileId, status }) => ({ profileId, status })),
+      saveProfile: (profile) => this.db.saveProfile(ProfileSchema.parse(profile)),
+      saveGroup: (group) => this.db.saveConnectionGroup(group),
+      onConnectionsChanged: () => this.windows.broadcast('connections-changed', null),
+      ask: async (question, signal) => {
+        this.mainWindow?.show()
+        this.mainWindow?.flashFrame(true)
+        const agreed = await this.confirmAction(question, signal)
+        this.mainWindow?.flashFrame(false)
+        // A question that timed out was not agreed to, whatever closed it.
+        return agreed && !signal.aborted
+      },
+      isLocked: () => this.lock.isLocked,
+      audit: (entry) => this.auditAction(entry),
+    })
+
+    this.lockReady = this.lock.load().catch((error) => console.error('[lock]', error))
+    void this.api.start()
+    setInterval(() => this.lock.idle(powerMonitor.getSystemIdleTime()), 15_000).unref()
+    powerMonitor.on('lock-screen', () => this.lock.screenLocked())
+  }
+
+  private async handleAccess(request: IpcRequest): Promise<IpcResponse | null> {
+    switch (request.channel) {
+      case 'tunnels:list':
+        return { success: true, data: this.tunnels.list() }
+      case 'tunnels:save':
+        this.tunnels.save(request.data)
+        return { success: true }
+      case 'tunnels:delete':
+        this.tunnels.delete(request.data.id)
+        return { success: true }
+      case 'tunnels:open': {
+        const { id } = request.data
+        await this.tunnels.start(id)
+        const tunnel = this.tunnels.list().find((item) => item.id === id)!
+        this.auditAction({
+          profileId: tunnel.profileId,
+          source: 'tunnels',
+          action: 'Open tunnel',
+          commands: [`${tunnel.localPort} to ${tunnel.remoteHost}:${tunnel.remotePort}`],
+        })
+        return { success: true }
+      }
+      case 'tunnels:close':
+        this.tunnels.close(request.data.id)
+        return { success: true }
+      case 'vscode:open-remote': {
+        const profile = this.db.getProfile(request.data.profileId)
+        if (!profile) return { success: false, error: 'That connection no longer exists' }
+        const target = resolveProfileVars(profile, this.sshManager.globalVariables())
+        const { alias } = await this.vscode.open(target, request.data.folder)
+        this.auditAction({
+          profileId: profile.id,
+          source: 'vscode',
+          action: 'Open in VS Code',
+          commands: [request.data.folder ?? 'home'],
+        })
+        return { success: true, data: { alias, extension: VsCodeRemote.extensionInstalled() } }
+      }
+      case 'vscode:open-local': {
+        const picked = await dialog.showOpenDialog(this.mainWindow!, {
+          properties: ['openDirectory'],
+        })
+        if (!picked.canceled) await openVsCode([picked.filePaths[0]])
+        return { success: true }
+      }
+      case 'lock:state':
+        return { success: true, data: this.lock.state() }
+      case 'lock:configure':
+        this.lock.configure(request.data)
+        return { success: true, data: this.lock.state() }
+      case 'lock:set-passphrase':
+        await this.lock.setPassphrase(request.data.current, request.data.next)
+        return { success: true, data: this.lock.state() }
+      case 'lock:lock':
+        this.lock.lock()
+        return { success: true }
+      case 'lock:unlock':
+        await this.lock.unlock(request.data.passphrase)
+        return { success: true }
+      default:
+        return this.api.handle(request)
+    }
+  }
+
+  private async runSavedSync(
+    id: string,
+    options: { dryRun: boolean; interactive: boolean; allowProduction: boolean; signal: AbortSignal }
+  ): Promise<string> {
+    const sync = this.folderSyncs().find((item) => item.id === id)
+    if (!sync) throw new Error('That folder sync no longer exists')
+    const plan = await this.files.planSync(sync, options.interactive)
+    const count = (kind: string) => plan.actions.filter((action) => action.kind === kind).length
+    const summary = `${count('copy')} copied, ${count('mkdir')} folders created, ${count('delete')} deleted`
+    if (options.dryRun) {
+      const list = plan.actions.map((action) => `${action.kind} ${action.on} ${action.path}`)
+      return [`Would be: ${summary}`, ...list.slice(0, 500)].join('\n')
+    }
+    if (plan.actions.length === 0) return 'Nothing to do'
+    const touchesProduction = plan.actions.some((action) => {
+      const { side } = sync[action.on]
+      return (
+        side.kind === 'profile' &&
+        this.db.getProfile(side.profileId)?.details.environment === 'production'
+      )
+    })
+    if (touchesProduction && !options.interactive && !options.allowProduction) {
+      throw new Error('This would change a production server, which the task may not do unattended')
+    }
+    const { id: jobId, finished } = await this.files.runSync(plan.id, {
+      interactive: options.interactive,
+    })
+    options.signal.addEventListener('abort', () => this.files.jobs.cancel(jobId), { once: true })
+    const job = await finished
+    if (job.status !== 'done') throw new Error(job.errors.join('\n') || 'Stopped')
+    return summary
+  }
+
+  private readonly vaultSecrets = {
+    get: (account: string) => keytar.getPassword(VAULT_SERVICE, account),
+    set: (account: string, value: string) => keytar.setPassword(VAULT_SERVICE, account, value),
+    delete: async (account: string) => {
+      await keytar.deletePassword(VAULT_SERVICE, account)
+    },
+  }
+
+  private folderSyncs(): FolderSync[] {
+    return FolderSyncSchema.array().parse(this.db.getSetting('folderSyncs' as never) ?? [])
+  }
+
+  private askAboutHostKey(check: HostKeyCheck): Promise<boolean> {
+    const ask = async (): Promise<boolean> => {
+      // Another tab to the same host may have been answered while this waited.
+      const known = this.hostKeys
+        .list()
+        .some((key) => key.hostId === check.hostId && key.fingerprint === check.fingerprint)
+      if (known) return true
+
+      const isNew = check.status === 'new'
+      const onFile = check.known.map((key) => `  ${key.type} ${key.fingerprint}`).join('\n')
+      const options = {
+        type: isNew ? ('question' as const) : ('warning' as const),
+        title: isNew ? 'New host' : 'Host identity changed',
+        message: isNew
+          ? `Connect to ${check.hostId} for the first time?`
+          : `WARNING: ${check.hostId} is not presenting the key it used before.`,
+        detail: isNew
+          ? `Its host key is\n  ${check.type} ${check.fingerprint}\n\n` +
+            'Compare this with the fingerprint from the server or its administrator. ' +
+            'It will be remembered, and you will be warned if it ever changes.'
+          : `It presented\n  ${check.type} ${check.fingerprint}\nOn file:\n${onFile}\n\n` +
+            'This happens when a server is reinstalled. It also happens when someone is ' +
+            'intercepting the connection. Continue only if you know why it changed.',
+        buttons: isNew ? ['Trust and connect', 'Cancel'] : ['Replace key and connect', 'Cancel'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      }
+      const { response } = this.mainWindow
+        ? await dialog.showMessageBox(this.mainWindow, options)
+        : await dialog.showMessageBox(options)
+      const accepted = response === 0
+
+      this.logAudit({
+        userMachine: this.userMachine,
+        sessionId: 'host-keys',
+        profileLabel: check.hostId,
+        macroName: 'Host key',
+        commands: [
+          `${accepted ? 'accepted' : 'declined'} ${check.status} host key ${check.type} ${check.fingerprint}`,
+        ],
+        result: accepted ? 'success' : 'error',
+      })
+      return accepted
+    }
+
+    const answer = this.hostKeyQuestions.then(ask)
+    this.hostKeyQuestions = answer.catch(() => undefined)
+    return answer
+  }
+
   /** Runs a profile's attached startup script once its shell is ready. */
   private async runStartupMacro(sessionId: string) {
     const session = this.sshManager.getSession(sessionId)
@@ -704,7 +1176,13 @@ class SmartcomRevisitedApp {
 
       this.assistant?.cancelAll()
       this.windows?.closeAll()
+      this.files?.shutdown()
+      this.api?.stop()
+      this.tunnels?.closeAll()
+      this.vscode?.closeAll()
+      this.operations?.stop()
       this.sshManager?.shutdown()
+      this.pool?.closeAll()
       this.db?.close()
     })
   }
@@ -873,6 +1351,13 @@ class SmartcomRevisitedApp {
           (profile ? `quick: ${formatQuickTarget(profile)}` : 'quick connect'),
       }
     }
+    // Secrets typed into a command must not outlive it here.
+    entry = {
+      ...entry,
+      commands: entry.commands.map((command) => redact(command)),
+      stdoutSnippet: entry.stdoutSnippet && redact(entry.stdoutSnippet),
+      stderrSnippet: entry.stderrSnippet && redact(entry.stderrSnippet),
+    }
     try {
       this.db.logAudit(entry)
     } catch (error) {
@@ -884,6 +1369,14 @@ class SmartcomRevisitedApp {
     ipcMain.handle('ipc-request', async (_event, rawRequest): Promise<IpcResponse> => {
       try {
         const request = IpcRequestSchema.parse(rawRequest)
+
+        await this.lockReady
+        if (this.lock.isLocked && !['lock:state', 'lock:unlock'].includes(request.channel)) {
+          return { success: false, error: 'SmartCOM is locked' }
+        }
+        const handled =
+          (await this.operations.handle(request)) ?? (await this.handleAccess(request))
+        if (handled) return handled
 
         switch (request.channel) {
           // ---------------------------------------------------------- profiles
@@ -898,6 +1391,8 @@ class SmartcomRevisitedApp {
 
           case 'profiles:delete': {
             await getKeychainManager().deleteAllForAccount(`${request.data.id}:`)
+            this.operations.monitor.forget(request.data.id)
+            this.tunnels.forget(request.data.id)
             return { success: true, data: this.db.deleteProfile(request.data.id) }
           }
 
@@ -906,6 +1401,208 @@ class SmartcomRevisitedApp {
             if (!profile) return { success: false, error: 'Profile not found' }
             return { success: true, data: await this.sshManager.testConnection(profile) }
           }
+
+          case 'files:list':
+            return { success: true, data: await this.files.list(request.data) }
+
+          case 'files:make-folder':
+            await this.files.makeFolder(request.data)
+            return { success: true }
+
+          case 'files:make-file':
+            await this.files.makeFile(request.data)
+            return { success: true }
+
+          case 'files:move': {
+            const { side, from, to } = request.data
+            return { success: true, data: await this.files.move(side, from, to) }
+          }
+
+          case 'files:chmod': {
+            const { side, paths, mode, recursive } = request.data
+            return { success: true, data: await this.files.chmod(side, paths, mode, recursive) }
+          }
+
+          case 'files:delete':
+            return {
+              success: true,
+              data: { jobId: await this.files.remove(request.data.side, request.data.paths) },
+            }
+
+          case 'files:search': {
+            const { place, name, content } = request.data
+            return { success: true, data: await this.files.search(place, { name, content }) }
+          }
+
+          case 'files:copy': {
+            const { from, to, onConflict, rename } = request.data
+            return { success: true, data: await this.files.copy(from, to, onConflict, rename) }
+          }
+
+          case 'files:compare-folders': {
+            const { left, right, options } = request.data
+            return { success: true, data: await this.files.compareFolders(left, right, options) }
+          }
+
+          case 'files:compare-files':
+            return {
+              success: true,
+              data: await this.files.compareFiles(request.data.left, request.data.right),
+            }
+
+          case 'files:plan-sync':
+            return { success: true, data: await this.files.planSync(request.data) }
+
+          case 'files:run-sync': {
+            const { id } = await this.files.runSync(request.data.planId)
+            return { success: true, data: { jobId: id } }
+          }
+
+          case 'files:syncs':
+            return { success: true, data: this.folderSyncs() }
+
+          case 'files:save-sync': {
+            const sync = { ...request.data, id: request.data.id ?? randomUUID() }
+            const others = this.folderSyncs().filter((item) => item.id !== sync.id)
+            this.db.setSetting('folderSyncs' as never, [...others, sync] as never)
+            return { success: true, data: this.folderSyncs() }
+          }
+
+          case 'files:delete-sync': {
+            const kept = this.folderSyncs().filter((item) => item.id !== request.data.id)
+            this.db.setSetting('folderSyncs' as never, kept as never)
+            return { success: true, data: kept }
+          }
+
+          case 'files:read':
+            return { success: true, data: await this.files.read(request.data) }
+
+          case 'files:write': {
+            const { place, text, basedOn } = request.data
+            return { success: true, data: await this.files.write(place, text, basedOn) }
+          }
+
+          case 'files:edit-in-vscode':
+            await this.files.editExternally(request.data)
+            return { success: true }
+
+          case 'files:pick-folder': {
+            const picked = await dialog.showOpenDialog(this.mainWindow!, {
+              properties: ['openDirectory', 'createDirectory'],
+            })
+            return { success: true, data: picked.canceled ? null : picked.filePaths[0] }
+          }
+
+          case 'files:jobs':
+            return { success: true, data: this.files.jobs.list() }
+
+          case 'files:cancel-job':
+            this.files.jobs.cancel(request.data.id)
+            return { success: true }
+
+          case 'files:clear-jobs':
+            this.files.jobs.clearFinished()
+            return { success: true }
+
+          case 'aws:profiles':
+            return { success: true, data: await this.aws.listProfiles() }
+
+          case 'aws:save-profile':
+            await this.aws.saveProfile(request.data.profile, request.data.keys)
+            return { success: true, data: await this.aws.listProfiles() }
+
+          case 'aws:delete-profile':
+            await this.aws.deleteProfile(request.data.name)
+            return { success: true, data: await this.aws.listProfiles() }
+
+          case 'aws:sign-in':
+            return { success: true, data: await this.aws.signIn(request.data.name) }
+
+          case 'aws:sign-out':
+            await this.aws.signOut(request.data.name)
+            return { success: true, data: await this.aws.listProfiles() }
+
+          case 'aws:sso-roles':
+            return {
+              success: true,
+              data: await this.aws.listSsoRoles(request.data.startUrl, request.data.ssoRegion),
+            }
+
+          case 'aws:org-accounts':
+            return {
+              success: true,
+              data: await this.aws.listOrganizationAccounts(request.data.name),
+            }
+
+          case 'aws:discover': {
+            const { profiles, regions } = request.data
+            // One account being refused must not hide what the others found.
+            const found = await Promise.all(
+              profiles.map((name) =>
+                this.aws.discover(name, regions, { interactive: true }).catch((error) => ({
+                  instances: [],
+                  problems: [`${name}: ${error instanceof Error ? error.message : error}`],
+                }))
+              )
+            )
+            return {
+              success: true,
+              data: {
+                instances: found.flatMap((result) => result.instances),
+                problems: found.flatMap((result) => result.problems),
+              },
+            }
+          }
+
+          case 'aws:import':
+            return {
+              success: true,
+              data: importInstances(request.data.instances, request.data.options, this.db),
+            }
+
+          case 'ssh-config:scan':
+            return {
+              success: true,
+              data: readSshConfig(join(homedir(), '.ssh', 'config')),
+            }
+
+          case 'ssh-config:import':
+            return {
+              success: true,
+              data: importSshConfig(
+                readSshConfig(join(homedir(), '.ssh', 'config')),
+                request.data.aliases,
+                this.db.listProfiles(),
+                request.data.groupId,
+                (profile) => this.db.saveProfile(profile)
+              ),
+            }
+
+          case 'host-keys:list':
+            return { success: true, data: this.hostKeys.list() }
+
+          case 'host-keys:forget': {
+            const { hostId } = request.data
+            this.hostKeys.forget(hostId)
+            this.logAudit({
+              userMachine: this.userMachine,
+              sessionId: 'host-keys',
+              profileLabel: hostId,
+              macroName: 'Host key',
+              commands: ['forgot the host key; the next connection will ask again'],
+              result: 'success',
+            })
+            return { success: true, data: this.hostKeys.list() }
+          }
+
+          case 'auth:pending':
+            return { success: true, data: this.authPrompts.pending() }
+
+          case 'auth:answer':
+            return {
+              success: true,
+              data: this.authPrompts.answer(request.data.requestId, request.data.answers),
+            }
 
           case 'profiles:scan-securecrt': {
             const folder = request.data.folder || (await this.pickSecureCrtFolder())
@@ -1171,6 +1868,12 @@ class SmartcomRevisitedApp {
           case 'sessions:list':
             return { success: true, data: this.sshManager.listSessions() }
 
+          case 'sessions:reconnect':
+            return {
+              success: true,
+              data: { started: this.sshManager.reconnectSession(request.data.sessionId) },
+            }
+
           case 'sessions:open': {
             const profile = this.db.getProfile(request.data.profileId)
             if (!profile) return { success: false, error: 'Profile not found' }
@@ -1281,9 +1984,10 @@ class SmartcomRevisitedApp {
             }
 
           case 'sessions:broadcast': {
+            const allowed = new Set(this.guard.forBroadcast(request.data.sessionIds))
             const results = request.data.sessionIds.map((id) => ({
               sessionId: id,
-              sent: this.sshManager.sendToSession(id, request.data.text),
+              sent: allowed.has(id) && this.sshManager.sendToSession(id, request.data.text),
             }))
             return { success: true, data: { results } }
           }
@@ -1455,6 +2159,96 @@ class SmartcomRevisitedApp {
             const session = this.sshManager.getSession(sessionId)
 
             if (!session) return { success: false, error: 'Session not found' }
+
+            // A folder in the selection means walking it on the host first, so
+            // the operator is told what they are about to get before any
+            // folder picker, and asked once before anything is written.
+            if (files.some((file) => file.isDirectory)) {
+              const folders = files.filter((file) => file.isDirectory).length
+              let directory = ''
+
+              try {
+                const chosen = await dialog.showOpenDialog(this.mainWindow!, {
+                  title: `Save ${files.length} item${files.length === 1 ? '' : 's'} from ${session.profile.name}`,
+                  defaultPath: app.getPath('downloads'),
+                  properties: ['openDirectory', 'createDirectory'],
+                  buttonLabel: 'Save here',
+                })
+
+                if (chosen.canceled || !chosen.filePaths[0]) {
+                  return { success: false, error: 'Download cancelled' }
+                }
+                directory = chosen.filePaths[0]
+
+                const plan = await this.sshManager.withRemoteReaddir(sessionId, (readdir) =>
+                  planDownload(files, directory, readdir)
+                )
+
+                if (plan.files.length === 0 && plan.directories.length === 0) {
+                  return { success: false, error: 'There was nothing to download.' }
+                }
+
+                const notes = [
+                  plan.skipped.length > 0
+                    ? `${plan.skipped.length} link${plan.skipped.length === 1 ? ' is' : 's are'} skipped.`
+                    : '',
+                  plan.unreadable.length > 0
+                    ? `${plan.unreadable.length} folder${plan.unreadable.length === 1 ? '' : 's'} could not be read and ${plan.unreadable.length === 1 ? 'is' : 'are'} left out: ` +
+                      plan.unreadable
+                        .slice(0, 3)
+                        .map((item) => item.remotePath)
+                        .join(', ') +
+                      (plan.unreadable.length > 3 ? ', …' : '') +
+                      '.'
+                    : '',
+                ].filter(Boolean)
+
+                const answer = await dialog.showMessageBox(this.mainWindow!, {
+                  type: 'question',
+                  title: 'Download',
+                  message:
+                    `Download ${plan.files.length} file${plan.files.length === 1 ? '' : 's'} ` +
+                    `(${formatSftpBytes(plan.bytes)}) in ${plan.directories.length} folder${plan.directories.length === 1 ? '' : 's'} ` +
+                    `from ${session.profile.name} to ${directory}?`,
+                  detail: [
+                    `Each folder is saved under its own name; one that is already there is saved alongside as "name (2)".`,
+                    ...notes,
+                  ].join(' '),
+                  buttons: ['Download', 'Cancel'],
+                  defaultId: 0,
+                  cancelId: 1,
+                })
+
+                if (answer.response !== 0) return { success: false, error: 'Download cancelled' }
+
+                await makeLocalDirectories(plan.directories)
+                const ids = this.sftp.enqueueDownloads(sessionId, plan.files)
+
+                this.logAudit({
+                  userMachine: this.userMachine,
+                  sessionId,
+                  profileId: session.profile.id!,
+                  macroName: 'Folder download',
+                  commands: [
+                    ...files
+                      .filter((file) => file.isDirectory)
+                      .map((file) => `sftp get -r ${file.remotePath} -> ${directory}`),
+                    ...plan.files.map((file) => `sftp get ${file.remotePath}`),
+                  ],
+                  result: 'success',
+                })
+
+                return {
+                  success: true,
+                  data: { queued: ids.length, directory, folders },
+                }
+              } catch (error) {
+                return {
+                  success: false,
+                  error: error instanceof Error ? error.message : String(error),
+                }
+              }
+            }
 
             // The destination is chosen once, in the system's own picker.
             // Prompting per file is unusable for a queue, and confining it to
@@ -1707,6 +2501,7 @@ class SmartcomRevisitedApp {
           }
 
           case 'scripts:run': {
+            await this.guard.before(request.data.sessionId, 'this script')
             // Globals apply here too, so `--log {{KBSTECHLOG}}` in the arguments
             // box behaves the same as it does inside a button.
             const globals = loadGlobals(this.globalsPath()).values
@@ -1789,6 +2584,7 @@ class SmartcomRevisitedApp {
                 ? { ...stored, steps: stored.steps.slice(fromStep ?? 0, toStep ?? stored.steps.length) }
                 : stored
 
+            await this.guard.before(sessionId, `"${stored.name}"`, (fromStep ?? 0) > 0)
             const result = await this.sshManager.runMacro(sessionId, macro, variables)
 
             this.logAudit({
@@ -1915,6 +2711,7 @@ class SmartcomRevisitedApp {
             for (const [key, value] of Object.entries(request.data)) {
               this.db.setSetting(key as keyof Settings, value)
             }
+            if ('broadcastInput' in request.data) this.guard.broadcastChanged()
 
             const updated = this.db.getAllSettings()
             this.sshManager.configureLogging({
@@ -2065,11 +2862,22 @@ class SmartcomRevisitedApp {
               return { success: false, error: 'A password is required to install the key' }
             }
 
+            const target = resolveProfileVars(profile, this.sshManager.globalVariables())
+            const route = await this.sshManager.openRoute(target, true)
             const deployed = await installPublicKeyViaPassword(
-              profile,
+              target,
               resolvedPassword,
-              key.publicKey
-            )
+              key.publicKey,
+              {
+                connect: (client, config) =>
+                  this.sshManager.connectVerified(
+                    client,
+                    { ...config, sock: route.sock },
+                    { timeoutMs: 15000, hostId: route.hostId }
+                  ),
+                describeError: (client, error) => this.sshManager.connectError(client, error),
+              }
+            ).finally(() => route.close())
             return deployed.success
               ? { success: true, data: deployed }
               : { success: false, error: deployed.error }
@@ -2357,6 +3165,7 @@ class SmartcomRevisitedApp {
               return { success: false, error: decision.message }
             }
 
+            await this.guard.before(sessionId, `"${command}"`)
             const sent = this.sshManager.sendToSession(sessionId, `${command}${ENTER}`)
             if (!sent) {
               return { success: false, error: 'The session did not accept the command.' }

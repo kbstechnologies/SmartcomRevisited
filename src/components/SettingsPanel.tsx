@@ -2,6 +2,9 @@ import { useState, useEffect } from 'react'
 import SecureCrtPanel from './SecureCrtPanel'
 import TldrSettings from './TldrSettings'
 import CloudSettings from './CloudSettings'
+import HostKeyList from './HostKeyList'
+import LockSettings from './LockSettings'
+import ApiSettings from './ApiSettings'
 import { useStore } from '../store/useStore'
 import { SettingsSchema } from '@shared/types'
 import type { Settings } from '@shared/types'
@@ -64,6 +67,7 @@ export default function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
     { id: 'tldr', label: 'tldr', icon: '📖' },
     { id: 'cloud', label: 'Cloud', icon: '☁️' },
     { id: 'security', label: 'Security', icon: '🔒' },
+    { id: 'api', label: 'API and AI', icon: '🔌' },
     { id: 'advanced', label: 'Advanced', icon: '🧰' },
   ]
 
@@ -255,19 +259,6 @@ export default function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
                         </label>
                       </div>
 
-                      <div className="form-group">
-                        <label className="form-label">Default Shell</label>
-                        <input
-                          type="text"
-                          value={formData.defaultShell || '/bin/bash'}
-                          onChange={(e) => handleChange('defaultShell', e.target.value)}
-                          className="form-input"
-                          placeholder="/bin/bash"
-                        />
-                        <p className="text-xs text-gray-400 mt-1">
-                          Shell to use for new terminal sessions
-                        </p>
-                      </div>
                     </div>
                   </div>
                 )}
@@ -323,12 +314,14 @@ export default function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
 
                 {activeTab === 'advanced' && <SecureCrtPanel />}
 
+                {activeTab === 'api' && <ApiSettings />}
+
                 {activeTab === 'security' && (
                   <div className="space-y-6">
                     <div>
                       <h3 className="text-lg font-medium text-white mb-4">Security Settings</h3>
-                      
-                      <div className="bg-gray-700 border border-gray-600 rounded-lg p-4">
+
+                      <div className="bg-gray-700 border border-gray-600 rounded-lg p-4 mb-4">
                         <h4 className="text-sm font-medium text-gray-300 mb-2">Credential Storage</h4>
                         <p className="text-xs text-gray-400 mb-3">
                           Passwords and private key passphrases are securely stored using your system&apos;s 
@@ -342,25 +335,8 @@ export default function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
                         </div>
                       </div>
 
-                      <div className="bg-gray-700 border border-gray-600 rounded-lg p-4">
-                        <h4 className="text-sm font-medium text-gray-300 mb-2">Connection Security</h4>
-                        <ul className="text-xs text-gray-400 space-y-1">
-                          <li>• All SSH connections use strong encryption</li>
-                          <li>• Host key verification is enforced</li>
-                          <li>• Private keys are loaded from secure storage only</li>
-                          <li>• No credentials are stored in plain text</li>
-                        </ul>
-                      </div>
-
-                      <div className="bg-gray-700 border border-gray-600 rounded-lg p-4">
-                        <h4 className="text-sm font-medium text-gray-300 mb-2">Data Protection</h4>
-                        <ul className="text-xs text-gray-400 space-y-1">
-                          <li>• Database is encrypted at rest</li>
-                          <li>• Sensitive command patterns are masked in logs</li>
-                          <li>• No telemetry or data collection</li>
-                          <li>• All data stays on your device</li>
-                        </ul>
-                      </div>
+                      <LockSettings />
+                      <HostKeyList />
                     </div>
                   </div>
                 )}

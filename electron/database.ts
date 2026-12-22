@@ -1,3 +1,6 @@
+import { AutomationStore } from './automation/automation-store'
+import { MonitorStore } from './monitor/monitor-store'
+import { SessionHistory } from './session-history'
 import Database from 'better-sqlite3'
 import { basename, dirname, join } from 'path'
 import { mkdirSync, readdirSync, statSync, unlinkSync } from 'fs'
@@ -20,6 +23,8 @@ import {
   CONNECTION_FORMAT,
   FAVOURITES_SET_ID,
   FAVOURITES_SET_NAME,
+  RouteSchema,
+  ServerDetailsSchema,
   normaliseTags,
 } from '../src/shared/types'
 import type { SyncChange, SyncObjectType } from '../src/shared/cloud'
@@ -55,6 +60,9 @@ const currentAppVersion = (): string => process.env.SMARTCOM_APP_VERSION || app.
 export class DatabaseManager {
   private db: Database.Database
   private dbPath: string
+  private monitorStore?: MonitorStore
+  private automationStore?: AutomationStore
+  private sessionHistoryStore?: SessionHistory
   /** Snapshot taken during this startup, if the app version changed. */
   private backupPath: string | null = null
   private previousVersion: string | null = null
@@ -600,6 +608,11 @@ export class DatabaseManager {
     // Per-connection button sets. Existing rows default to `[]`, which means
     // "show everything" — an upgrade must not hide buttons someone was using.
     ensure('profiles', 'macro_set_ids', "TEXT NOT NULL DEFAULT '[]'")
+    // Jump hosts and Session Manager. NULL is a direct connection.
+    ensure('profiles', 'route_json', 'TEXT')
+    ensure('profiles', 'favorite', 'INTEGER NOT NULL DEFAULT 0')
+    ensure('profiles', 'details_json', 'TEXT')
+    ensure('connection_groups', 'parent_id', 'TEXT')
   }
 
   /**
@@ -615,6 +628,7 @@ export class DatabaseManager {
     shell_command as shellCommand, shell_args as shellArgs,
     shell_cwd as shellCwd, shell_kind as shellKind,
     startup_macro_id as startupMacroId, macro_set_ids as macroSetIds, tags,
+    route_json as route, favorite, details_json as details,
     created_at as createdAt, updated_at as updatedAt
   `
 
@@ -662,9 +676,31 @@ export class DatabaseManager {
     }
   }
 
+  private static parseDetails(raw: unknown): Profile['details'] {
+    try {
+      return ServerDetailsSchema.parse(raw ? JSON.parse(String(raw)) : {})
+    } catch {
+      return ServerDetailsSchema.parse({})
+    }
+  }
+
+  /** An unreadable route becomes `unsupported`, never a direct connection. */
+  private static parseRoute(raw: unknown): Profile['route'] {
+    if (raw === null || raw === undefined) return undefined
+    try {
+      const parsed = RouteSchema.safeParse(JSON.parse(String(raw)))
+      return parsed.success ? parsed.data : { kind: 'unsupported' }
+    } catch {
+      return { kind: 'unsupported' }
+    }
+  }
+
   private static toProfile(row: Record<string, unknown>): Profile {
     return {
       ...(DatabaseManager.stripNulls(row) as unknown as Profile),
+      route: DatabaseManager.parseRoute(row.route),
+      favorite: Boolean(row.favorite),
+      details: DatabaseManager.parseDetails(row.details),
       macroSetIds: DatabaseManager.parseStringArray(row.macroSetIds),
       // Stored as JSON so a WSL distro name or a path with spaces survives the
       // round trip; a joined command line would have to be re-split to read.
@@ -707,8 +743,8 @@ export class DatabaseManager {
         (id, name, transport, group_id, host, port, username, auth_method,
          key_path, key_id, serial_path, baud_rate, data_bits, stop_bits,
          parity, flow_control, shell_command, shell_args, shell_cwd, shell_kind,
-         startup_macro_id, macro_set_ids, tags)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         startup_macro_id, macro_set_ids, tags, route_json, favorite, details_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       profile.name,
@@ -740,7 +776,10 @@ export class DatabaseManager {
       // Tags are *not* pruned against anything — the point of a tag is that it
       // can name a set that does not exist here yet, and start matching the day
       // one is installed.
-      JSON.stringify(normaliseTags(profile.tags))
+      JSON.stringify(normaliseTags(profile.tags)),
+      profile.route ? JSON.stringify(profile.route) : null,
+      profile.favorite ? 1 : 0,
+      JSON.stringify(profile.details ?? {})
     )
 
     return this.getProfile(id)!
@@ -762,7 +801,13 @@ export class DatabaseManager {
       : all
 
     const usedGroupIds = new Set(profiles.map((p) => p.groupId).filter(Boolean))
-    const groups = this.listConnectionGroups().filter((group) => usedGroupIds.has(group.id))
+    const allGroups = this.listConnectionGroups()
+    // A nested group travels with the groups it sits inside.
+    for (const id of usedGroupIds) {
+      const parentId = allGroups.find((group) => group.id === id)?.parentId
+      if (parentId) usedGroupIds.add(parentId)
+    }
+    const groups = allGroups.filter((group) => usedGroupIds.has(group.id))
 
     return {
       format: CONNECTION_FORMAT,
@@ -784,6 +829,13 @@ export class DatabaseManager {
   } {
     const groupIdMap = new Map<string, string>()
     const profileIds: string[] = []
+    // Minted up front so a connection can name a jump host later in the file.
+    const newIds = bundle.profiles.map(() => uuidv4())
+    const profileIdMap = new Map(
+      bundle.profiles.flatMap((profile, index) =>
+        profile.id ? [[profile.id, newIds[index]] as const] : []
+      )
+    )
     const renamed: Array<{ from: string; to: string }> = []
 
     const nameTaken = (table: string, name: string) =>
@@ -802,24 +854,50 @@ export class DatabaseManager {
     }
 
     this.db.transaction(() => {
-      for (const group of bundle.groups) {
+      // Outer groups first, so each can be placed inside the copy of its parent.
+      const placed = new Set<ConnectionGroup>()
+      const ordered: ConnectionGroup[] = []
+      const place = (group: ConnectionGroup) => {
+        if (placed.has(group)) return
+        placed.add(group)
+        const parent = bundle.groups.find((item) => item.id && item.id === group.parentId)
+        if (parent) place(parent)
+        ordered.push(group)
+      }
+      bundle.groups.forEach(place)
+
+      for (const group of ordered) {
         const newId = uuidv4()
         if (group.id) groupIdMap.set(group.id, newId)
 
         const name = freeName('connection_groups', group.name)
         claimed.add(name)
-        this.saveConnectionGroup({ ...group, id: newId, name })
+        this.saveConnectionGroup({
+          ...group,
+          id: newId,
+          name,
+          parentId: group.parentId ? groupIdMap.get(group.parentId) : undefined,
+        })
       }
 
-      for (const profile of bundle.profiles) {
+      for (const [index, profile] of bundle.profiles.entries()) {
         const name = freeName('profiles', profile.name)
         claimed.add(name)
-        const newId = uuidv4()
+        const newId = newIds[index]
         profileIds.push(newId)
         this.saveProfile({
           ...profile,
           id: newId,
           name,
+          // A jump host left out of the file keeps its old id, so connecting
+          // says it is missing instead of going around it.
+          route:
+            profile.route?.kind === 'jump'
+              ? {
+                  ...profile.route,
+                  hops: profile.route.hops.map((hop) => profileIdMap.get(hop) ?? hop),
+                }
+              : profile.route,
           groupId: profile.groupId ? groupIdMap.get(profile.groupId) : undefined,
           // A startup macro from another machine will not exist here.
           startupMacroId: profile.startupMacroId
@@ -845,7 +923,7 @@ export class DatabaseManager {
   listConnectionGroups(): ConnectionGroup[] {
     return this.db
       .prepare(`
-        SELECT id, name, description, color, sort_order as sortOrder,
+        SELECT id, name, parent_id as parentId, description, color, sort_order as sortOrder,
                created_at as createdAt, updated_at as updatedAt
         FROM connection_groups ORDER BY sort_order, name
       `)
@@ -855,23 +933,62 @@ export class DatabaseManager {
 
   saveConnectionGroup(group: ConnectionGroup): ConnectionGroup {
     const id = group.id ?? uuidv4()
+
+    // A group inside itself would never be drawn, and its servers with it.
+    const parents = new Map(this.listConnectionGroups().map((g) => [g.id!, g.parentId]))
+    let parentId = group.parentId || undefined
+    const seen = new Set<string>()
+    for (let at = parentId; at; at = parents.get(at)) {
+      if (at === id || seen.has(at)) {
+        parentId = undefined
+        break
+      }
+      seen.add(at)
+    }
+
     this.db
       .prepare(`
-        INSERT OR REPLACE INTO connection_groups (id, name, description, color, sort_order)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO connection_groups
+          (id, name, parent_id, description, color, sort_order)
+        VALUES (?, ?, ?, ?, ?, ?)
       `)
-      .run(id, group.name, group.description ?? null, group.color ?? null, group.sortOrder)
+      .run(
+        id,
+        group.name,
+        parentId ?? null,
+        group.description ?? null,
+        group.color ?? null,
+        group.sortOrder
+      )
 
     return this.listConnectionGroups().find((g) => g.id === id)!
   }
 
   deleteConnectionGroup(id: string): boolean {
-    // Connections outlive their folder; they simply become ungrouped.
-    this.db.prepare('UPDATE profiles SET group_id = NULL WHERE group_id = ?').run(id)
+    // Connections and inner groups outlive their folder, and move up one level.
+    const parentId = this.listConnectionGroups().find((g) => g.id === id)?.parentId ?? null
+    this.db.prepare('UPDATE profiles SET group_id = ? WHERE group_id = ?').run(parentId, id)
+    this.db
+      .prepare('UPDATE connection_groups SET parent_id = ? WHERE parent_id = ?')
+      .run(parentId, id)
     return this.db.prepare('DELETE FROM connection_groups WHERE id = ?').run(id).changes > 0
   }
 
+  get automation(): AutomationStore {
+    return (this.automationStore ??= new AutomationStore(this.db))
+  }
+
+  get sessionHistory(): SessionHistory {
+    return (this.sessionHistoryStore ??= new SessionHistory(this.db))
+  }
+
+  /** What each server reported. Made on first use, after the schema is ready. */
+  get monitoring(): MonitorStore {
+    return (this.monitorStore ??= new MonitorStore(this.db))
+  }
+
   deleteProfile(id: string): boolean {
+    this.monitoring.forget(id)
     const result = this.db.prepare('DELETE FROM profiles WHERE id = ?').run(id)
     return result.changes > 0
   }
@@ -1465,10 +1582,17 @@ export class DatabaseManager {
   private syncPayload(type: SyncObjectType, id: string): Record<string, unknown> | null {
     switch (type) {
       case 'group':
-        return (this.listConnectionGroups().find((group) => group.id === id) ??
-          null) as unknown as Record<string, unknown> | null
+      {
+        // Cleared fields are sent as null: left out, they would look like an
+        // older version that does not know them.
+        const group = this.listConnectionGroups().find((item) => item.id === id)
+        return group ? { ...group, parentId: group.parentId ?? null } : null
+      }
       case 'profile':
-        return this.getProfile(id) as unknown as Record<string, unknown> | null
+      {
+        const profile = this.getProfile(id)
+        return profile ? { ...profile, route: profile.route ?? null } : null
+      }
       case 'macro_set':
         return this.getMacroSet(id) as unknown as Record<string, unknown> | null
       case 'macro':
@@ -1490,11 +1614,29 @@ export class DatabaseManager {
 
     switch (type) {
       case 'group':
-        this.saveConnectionGroup(withId as unknown as ConnectionGroup)
+        this.saveConnectionGroup({
+          ...(withId as unknown as ConnectionGroup),
+          parentId:
+            'parentId' in payload
+              ? (payload.parentId as string | undefined)
+              : this.listConnectionGroups().find((group) => group.id === id)?.parentId,
+        })
         return
 
       case 'profile':
-        this.saveProfile(withId as unknown as Profile)
+        // An older version drops fields it does not know. Losing the route that
+        // way would turn a tunnelled connection into a direct one.
+        const current = this.getProfile(id)
+        this.saveProfile({
+          ...(withId as unknown as Profile),
+          route: 'route' in payload ? (payload.route as Profile['route']) : current?.route,
+          favorite:
+            'favorite' in payload ? Boolean(payload.favorite) : (current?.favorite ?? false),
+          details:
+            'details' in payload
+              ? (payload.details as Profile['details'])
+              : (current?.details ?? { fields: {} }),
+        })
         return
 
       case 'macro_set': {

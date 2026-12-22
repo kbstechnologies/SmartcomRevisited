@@ -7,6 +7,8 @@ interface VariableFormProps {
   description?: string
   fields: FormField[]
   submitLabel?: string
+  /** Leaves out each field's `{{NAME}}`, for questions that are not a button's. */
+  hideNames?: boolean
   onSubmit: (values: Record<string, string>) => void
   onCancel: () => void
 }
@@ -31,6 +33,7 @@ export default function VariableForm({
   description,
   fields,
   submitLabel = 'Run',
+  hideNames = false,
   onSubmit,
   onCancel,
 }: VariableFormProps) {
@@ -93,7 +96,9 @@ export default function VariableForm({
                   {field.required && field.type !== 'checkbox' && (
                     <span className="text-red-400 ml-1">*</span>
                   )}
-                  <span className="ml-2 font-mono text-gray-500">{`{{${field.name}}}`}</span>
+                  {!hideNames && (
+                    <span className="ml-2 font-mono text-gray-500">{`{{${field.name}}}`}</span>
+                  )}
                 </label>
 
                 {field.type === 'select' ? (

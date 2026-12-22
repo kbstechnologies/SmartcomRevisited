@@ -6,13 +6,17 @@ import {
   ArrowUpTrayIcon,
   ArrowUturnUpIcon,
   DocumentIcon,
+  EllipsisHorizontalIcon,
   FolderArrowDownIcon,
   FolderIcon,
   LinkIcon,
 } from '@heroicons/react/24/outline'
 import { useStore } from '../store/useStore'
 import SftpQueuePanel from './SftpQueuePanel'
+import FileJobsList, { useFileJobs } from './files/FileJobsList'
+import { useFileActions } from './files/useFileActions'
 import { formatSftpBytes, type SftpEntry } from '@shared/sftp'
+import { formatMode } from '@shared/files'
 import type { Session } from '@shared/types'
 
 /**
@@ -25,19 +29,22 @@ import type { Session } from '@shared/types'
  *
  * ## What it deliberately does not do
  *
- * **No renaming, no deleting.** Both change production equipment from a file
- * manager, where a misclick is indistinguishable from an intention.
+ * **Nothing changes on a single click.** Renaming, moving, permissions, editing
+ * and deleting live in the right-click menu. Deleting counts what would go and
+ * asks first, and every change is written to the audit log.
  *
- * Uploads are the exception, because copying a folder of configs or scripts
- * onto a box is exactly what people open this for. They go into the folder on
+ * Uploads go into the folder on
  * screen — Upload files, Upload folder, or drop from Explorer/Finder — and the
  * main process asks once, naming the count, size and destination, before
  * anything is written.
  *
- * **No recursive folder download.** Queueing a directory tree means walking it
- * first, which on a device with a large filesystem is a long silent pause
- * followed by a queue nobody asked for. Folders are for navigating; files are
- * selected and downloaded.
+ * **Folder downloads are asked about first.** Folders can be ticked and
+ * downloaded whole, like `scp -r`. Walking a tree on a device can take a
+ * while, so the pane says it is reading, and the main process names the file
+ * count and size and asks once before anything is written. The walk is bounded
+ * and skips links, so a whole filesystem picked by mistake stops with a
+ * message rather than a queue nobody asked for. (Until 1.9.x folders were for
+ * navigating only.)
  */
 
 interface Props {
@@ -97,10 +104,35 @@ export default function SftpExplorer({ session, isActive }: Props) {
     return entries.filter(entry => entry.name.toLowerCase().includes(needle))
   }, [entries, filter])
 
-  const selectableNames = useMemo(
-    () => visible.filter(entry => !entry.isDirectory).map(entry => entry.name),
-    [visible]
+  const actions = useFileActions({
+    session,
+    path,
+    reload: (target) => void load(target),
+    onProblem: setProblem,
+    onNote: setNote,
+  })
+  const reloadHere = useCallback(() => void load(path), [load, path])
+  const jobs = useFileJobs(reloadHere)
+  /** Right-clicking inside a selection means all of it. */
+  const menuTargets = (entry: SftpEntry) =>
+    selected.has(entry.name) ? visible.filter((item) => selected.has(item.name)) : [entry]
+
+  // Folders are selectable too: ticking one downloads it whole.
+  const selectableNames = useMemo(() => visible.map(entry => entry.name), [visible])
+
+  const selectedFolders = useMemo(
+    () =>
+      entries?.filter(entry => entry.isDirectory && selected.has(entry.name)).length ?? 0,
+    [entries, selected]
   )
+  const selectedFiles = selected.size - selectedFolders
+
+  const selectionLabel = [
+    selectedFiles > 0 ? `${selectedFiles} file${selectedFiles === 1 ? '' : 's'}` : '',
+    selectedFolders > 0 ? `${selectedFolders} folder${selectedFolders === 1 ? '' : 's'}` : '',
+  ]
+    .filter(Boolean)
+    .join(' and ')
 
   const toggle = (name: string) => {
     setSelected(current => {
@@ -119,23 +151,34 @@ export default function SftpExplorer({ session, isActive }: Props) {
 
     const files = names
       .map(name => entries?.find(entry => entry.name === name))
-      .filter((entry): entry is SftpEntry => Boolean(entry) && !entry!.isDirectory)
+      .filter((entry): entry is SftpEntry => Boolean(entry))
       .map(entry => ({
         remotePath: path.endsWith('/') ? `${path}${entry.name}` : `${path}/${entry.name}`,
         name: entry.name,
-        size: entry.size,
+        size: entry.isDirectory ? 0 : entry.size,
+        ...(entry.isDirectory ? { isDirectory: true } : {}),
       }))
 
     if (files.length === 0) return
 
+    const withFolders = files.some(file => file.isDirectory)
+    // Walking a folder on the host happens after the save-to picker and can
+    // take a while on a big tree; say so rather than look stuck.
+    if (withFolders) setNote('Choose where to save; the folder is then read on the host…')
+
     try {
       const result = await enqueue(session.id, files)
       setNote(
-        `Queued ${result.queued} file${result.queued === 1 ? '' : 's'} to ${result.directory}`
+        `Queued ${result.queued} file${result.queued === 1 ? '' : 's'}` +
+          (result.folders
+            ? ` from ${result.folders} folder${result.folders === 1 ? '' : 's'}`
+            : '') +
+          ` to ${result.directory}`
       )
       setSelected(new Set())
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      if (withFolders) setNote('')
       // Cancelling the folder picker is a decision, not a failure.
       if (!/cancel/i.test(message)) setProblem(message)
     }
@@ -267,12 +310,23 @@ export default function SftpExplorer({ session, isActive }: Props) {
         </button>
 
         <button
+          onClick={(event) =>
+            actions.openMenu(event, visible.filter((entry) => selected.has(entry.name)))
+          }
+          disabled={entries === null}
+          title="More: new folder, search, permissions, delete"
+          className="p-1 rounded hover:bg-gray-700 text-gray-300 disabled:opacity-30"
+        >
+          <EllipsisHorizontalIcon className="w-4 h-4" />
+        </button>
+
+        <button
           onClick={() => void download([...selected])}
           disabled={selected.size === 0}
           title={
             selected.size === 0
-              ? 'Select one or more files'
-              : `Download ${selected.size} file${selected.size === 1 ? '' : 's'}`
+              ? 'Select files or folders (a folder comes with everything in it)'
+              : `Download ${selectionLabel}`
           }
           className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-40 disabled:hover:bg-blue-600"
         >
@@ -311,6 +365,7 @@ export default function SftpExplorer({ session, isActive }: Props) {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false)
         }}
         onDrop={onDrop}
+        onContextMenu={(event) => entries !== null && actions.openMenu(event, [])}
       >
         {dragging && (
           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-blue-950/60 text-sm text-blue-100">
@@ -330,7 +385,7 @@ export default function SftpExplorer({ session, isActive }: Props) {
                 <th className="w-8 px-2 py-1">
                   <input
                     type="checkbox"
-                    aria-label="Select every file here"
+                    aria-label="Select everything here"
                     checked={selectableNames.length > 0 && selected.size === selectableNames.length}
                     onChange={event =>
                       setSelected(event.target.checked ? new Set(selectableNames) : new Set())
@@ -341,18 +396,20 @@ export default function SftpExplorer({ session, isActive }: Props) {
                 <th className="px-2 py-1 text-left font-medium">Name</th>
                 <th className="px-2 py-1 text-right font-medium w-24">Size</th>
                 <th className="px-2 py-1 text-left font-medium w-36">Modified</th>
+                <th className="px-2 py-1 text-left font-medium w-24">Permissions</th>
               </tr>
             </thead>
             <tbody>
               {visible.map(entry => (
                 <tr
                   key={entry.name}
+                  onContextMenu={(event) => actions.openMenu(event, menuTargets(entry))}
                   onDoubleClick={() =>
                     entry.isDirectory
                       ? void load(
                           path.endsWith('/') ? `${path}${entry.name}` : `${path}/${entry.name}`
                         )
-                      : toggle(entry.name)
+                      : actions.edit(entry.name)
                   }
                   className={clsx(
                     'border-b border-gray-800 hover:bg-gray-800',
@@ -360,14 +417,16 @@ export default function SftpExplorer({ session, isActive }: Props) {
                   )}
                 >
                   <td className="px-2 py-1">
-                    {!entry.isDirectory && (
-                      <input
-                        type="checkbox"
-                        aria-label={`Select ${entry.name}`}
-                        checked={selected.has(entry.name)}
-                        onChange={() => toggle(entry.name)}
-                      />
-                    )}
+                    <input
+                      type="checkbox"
+                      aria-label={
+                        entry.isDirectory
+                          ? `Select the folder ${entry.name} and everything in it`
+                          : `Select ${entry.name}`
+                      }
+                      checked={selected.has(entry.name)}
+                      onChange={() => toggle(entry.name)}
+                    />
                   </td>
                   <td className="px-2 py-1">
                     <button
@@ -407,6 +466,9 @@ export default function SftpExplorer({ session, isActive }: Props) {
                   <td className="px-2 py-1 text-gray-500">
                     {entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString() : '—'}
                   </td>
+                  <td className="px-2 py-1 text-gray-500 font-mono">
+                    {entry.mode === undefined ? '—' : formatMode(entry.mode)}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -417,6 +479,8 @@ export default function SftpExplorer({ session, isActive }: Props) {
       {/* The queue is part of the pane rather than a separate window: what is
           downloading is the other half of what you are looking at. */}
       <SftpQueuePanel sessionId={session.id} expandedByDefault={isActive} />
+      <FileJobsList jobs={jobs} />
+      {actions.elements}
     </div>
   )
 }

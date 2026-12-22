@@ -3,7 +3,8 @@
 A cross-platform Electron SSH terminal — PuTTY on steroids. Multiple sessions in a
 tmux-style grid, programmable macro buttons whose scripts are assembled from
 Scratch-like blocks, popup forms that feed variables into those scripts,
-one-click session logging, and managed SSH keys.
+one-click session logging, and managed SSH keys. Around the terminal it manages the
+servers themselves: AWS, files, health, services, automation, and an API for AI assistants.
 
 ## Features
 
@@ -47,6 +48,26 @@ one-click session logging, and managed SSH keys.
 - **Pop a terminal out** into its own window for a second monitor. The button
   panel stays in the main window and still targets whichever pane has focus, in
   any window; each window keeps its own view and its own scrollback
+
+### Managing servers
+- **Every way in**: directly, through jump hosts, or through **AWS Session Manager** without
+  the AWS command line. SSO sign-in opens by itself when it has expired, and EC2 servers can
+  be found across accounts, regions and organizations. MFA and Duo questions are shown to you
+- **Host keys are checked** on every connection, and a changed key stops it
+- **Files**: move, copy, permissions, search, an editor, server-to-server copies, and folder
+  comparison and sync
+- **Health** of watched servers with limits, history, alerts, webhooks and Prometheus metrics
+- **Services and logs**: status, start, stop, restart, reload and live logs
+- **Automation**: tasks with variables, schedules, dependencies, retries and dry runs, on one
+  server or many
+- **VS Code** on any server, and **tunnels** to what a server can reach
+- An **API and MCP server**, off by default, with permissions for each token and a person
+  asked before changes
+- **Production** servers ask before anything touches them, everything is in the audit log,
+  and SmartCOM can lock itself
+
+See the [guide to managing servers](docs/SERVER_ADMINISTRATION.md) and the
+[API and MCP reference](docs/API.md).
 
 ### Programmable buttons
 Buttons live in sets, carry an icon and colour, and run a script when clicked.

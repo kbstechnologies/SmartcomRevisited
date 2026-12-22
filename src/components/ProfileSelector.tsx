@@ -13,16 +13,23 @@ import {
   TrashIcon,
   ChevronRightIcon,
   ChevronDownIcon,
+  StarIcon,
 } from '@heroicons/react/24/outline'
+import { StarIcon as StarSolid } from '@heroicons/react/24/solid'
 import { useStore } from '../store/useStore'
 import ProfileForm from './ProfileForm'
 import GroupManager from './GroupManager'
+import SshConfigImport from './SshConfigImport'
+import { useServers } from '../store/useServers'
+import HealthBadge, { shownState } from './servers/HealthBadge'
+import { groupTree, withDescendants } from '../lib/groupTree'
 import type { Profile } from '@shared/types'
 
 /** Key under which collapsed folders are remembered. */
 const COLLAPSED_GROUPS_KEY = 'smartcom.collapsedConnectionGroups'
 /** Stand-in id for the bucket of connections that belong to no folder. */
 const UNGROUPED_KEY = '__ungrouped__'
+const FAVOURITES_KEY = '__favourites__'
 
 interface ProfileSelectorProps {
   onClose: () => void
@@ -31,6 +38,7 @@ interface ProfileSelectorProps {
 
 export default function ProfileSelector({ onClose, onConnected }: ProfileSelectorProps) {
   const profiles = useStore((state) => state.profiles)
+  const servers = useServers((state) => state.servers)
   const loadProfiles = useStore((state) => state.loadProfiles)
   const openSessions = useStore((state) => state.openSessions)
   const connectionGroups = useStore((state) => state.connectionGroups)
@@ -47,6 +55,9 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
   const [editingProfile, setEditingProfile] = useState<Profile | null>(null)
   const [showForm, setShowForm] = useState(false)
   const [showGroups, setShowGroups] = useState(false)
+  const [showSshConfig, setShowSshConfig] = useState(false)
+  const saveProfile = useStore((state) => state.saveProfile)
+  const setActiveDialog = useStore((state) => state.setActiveDialog)
   /** Connections awaiting the delete confirmation shown above the footer. */
   const [pendingDelete, setPendingDelete] = useState<Profile[] | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -92,27 +103,74 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
   const searching = search.trim().length > 0
 
   const filtered = useMemo(() => {
-    const term = search.trim().toLowerCase()
-    if (!term) return profiles
-    return profiles.filter((profile) =>
-      [profile.name, profile.host, profile.username].some((value) =>
-        value?.toLowerCase().includes(term)
-      )
-    )
-  }, [profiles, search])
+    const words = search.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (words.length === 0) return profiles
+    const paths = new Map(groupTree(connectionGroups).map((node) => [node.group.id, node.path]))
+    return profiles.filter((profile) => {
+      const { fields, ...details } = profile.details
+      const text = [
+        profile.name,
+        profile.host,
+        profile.username,
+        paths.get(profile.groupId),
+        ...profile.tags,
+        ...Object.values(details),
+        ...Object.values(fields),
+      ]
+        .join(' ')
+        .toLowerCase()
+      // Every word, in any order: "acme prod web" narrows rather than misses.
+      return words.every((word) => text.includes(word))
+    })
+  }, [profiles, search, connectionGroups])
 
   /** Filtered connections bucketed by folder, ungrouped last. */
   const grouped = useMemo(() => {
-    const buckets = connectionGroups.map((group) => ({
-      group,
-      items: filtered.filter((profile) => profile.groupId === group.id),
-    }))
-    const ungrouped = filtered.filter(
-      (profile) => !profile.groupId || !connectionGroups.some((g) => g.id === profile.groupId)
-    )
-    if (ungrouped.length > 0) buckets.push({ group: undefined as never, items: ungrouped })
-    return buckets.filter((bucket) => bucket.items.length > 0)
-  }, [filtered, connectionGroups])
+    const isHidden = (parentId: string | undefined): boolean => {
+      if (searching) return false
+      const seen = new Set<string>()
+      for (let at = parentId; at && !seen.has(at); ) {
+        if (collapsedGroups.has(at)) return true
+        seen.add(at)
+        at = connectionGroups.find((group) => group.id === at)?.parentId
+      }
+      return false
+    }
+    const buckets = groupTree(connectionGroups)
+      .filter(({ group }) => !isHidden(group.parentId))
+      .map(({ group, depth }) => {
+        const inside = withDescendants(group.id!, connectionGroups)
+        return {
+          key: group.id!,
+          name: group.name,
+          depth,
+          items: filtered.filter((profile) => profile.groupId === group.id),
+          /** Inner groups included: what the checkbox and the count are about. */
+          all: filtered.filter((profile) => profile.groupId && inside.has(profile.groupId)),
+        }
+      })
+    const special = (key: string, name: string, items: Profile[]) => ({
+      key,
+      name,
+      depth: 0,
+      items,
+      all: items,
+    })
+    const known = new Set(connectionGroups.map((group) => group.id))
+    return [
+      special(
+        FAVOURITES_KEY,
+        'Favourites',
+        filtered.filter((profile) => profile.favorite)
+      ),
+      ...buckets,
+      special(
+        UNGROUPED_KEY,
+        'Ungrouped',
+        filtered.filter((profile) => !profile.groupId || !known.has(profile.groupId))
+      ),
+    ].filter((bucket) => bucket.all.length > 0)
+  }, [filtered, connectionGroups, collapsedGroups, searching])
 
   /** Selects the whole folder, or clears it when already fully selected. */
   const toggleMany = (ids: string[]) => {
@@ -225,13 +283,13 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
     if (removed > 0) setNotice(`Deleted ${removed} connection${removed === 1 ? '' : 's'}`)
   }
 
-  const handleConnect = async () => {
-    if (selected.size === 0) return
+  const handleConnect = async (ids = Array.from(selected)) => {
+    if (ids.length === 0 || connecting) return
 
     setConnecting(true)
     setErrors([])
     try {
-      const results = await openSessions(Array.from(selected))
+      const results = await openSessions(ids)
       const failures = results.filter((result) => result.error)
 
       if (failures.length > 0) {
@@ -271,9 +329,23 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
     return <GroupManager onClose={() => setShowGroups(false)} />
   }
 
+  if (showSshConfig) {
+    return (
+      <SshConfigImport
+        onClose={(message) => {
+          setShowSshConfig(false)
+          if (message) {
+            setNotice(message)
+            void loadProfiles()
+          }
+        }}
+      />
+    )
+  }
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-lg bg-gray-800 border border-gray-700 shadow-xl">
+      <div className="w-full max-w-3xl max-h-[85vh] flex flex-col rounded-lg bg-gray-800 border border-gray-700 shadow-xl">
         <div className="flex items-center justify-between px-4 py-3 border-b border-gray-700">
           <h2 className="text-sm font-medium text-gray-100">Open sessions</h2>
           <button onClick={onClose} className="p-1 rounded hover:bg-gray-700 text-gray-400">
@@ -318,6 +390,23 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
             Import
           </button>
           <button
+            onClick={() => setShowSshConfig(true)}
+            title="Import hosts from ~/.ssh/config"
+            className="px-2 py-1.5 text-xs rounded bg-gray-700 border border-gray-600 text-gray-200 hover:bg-gray-600 whitespace-nowrap"
+          >
+            SSH config
+          </button>
+          <button
+            onClick={() => {
+              onClose()
+              setActiveDialog('aws')
+            }}
+            title="Sign in to AWS and add its servers"
+            className="px-2 py-1.5 text-xs rounded bg-gray-700 border border-gray-600 text-gray-200 hover:bg-gray-600"
+          >
+            AWS
+          </button>
+          <button
             onClick={handleExport}
             disabled={profiles.length === 0}
             title={
@@ -353,20 +442,23 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
                 : 'No connections match.'}
             </p>
           ) : (
-            grouped.map(({ group, items }) => {
-              const key = group?.id ?? UNGROUPED_KEY
+            grouped.map(({ key, name, depth, items, all }) => {
               const isCollapsed = collapsedGroups.has(key) && !searching
-              const selectedHere = items.filter((p) => selected.has(p.id!)).length
+              const selectedHere = all.filter((p) => selected.has(p.id!)).length
 
               return (
               <div key={key}>
                 {/* Group header: the checkbox selects the whole folder, the rest
                     of the row collapses it. */}
-                <div className="sticky top-0 z-10 flex items-center gap-2 px-4 py-1.5 bg-gray-900/95 border-b border-gray-700 backdrop-blur">
+                <div
+                  style={{ paddingLeft: 16 + depth * 16 }}
+                  className="sticky top-0 z-10 flex items-center gap-2 pr-4 py-1.5 bg-gray-900/95 border-b border-gray-700 backdrop-blur"
+                >
                   <input
                     type="checkbox"
-                    checked={items.every((p) => selected.has(p.id!))}
-                    onChange={() => toggleMany(items.map((p) => p.id!))}
+                    aria-label={`Select everything in ${name}`}
+                    checked={all.every((p) => selected.has(p.id!))}
+                    onChange={() => toggleMany(all.map((p) => p.id!))}
                     className="rounded border-gray-600 bg-gray-700 text-blue-500 focus:ring-blue-500"
                   />
                   <button
@@ -381,9 +473,9 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
                     )}
                     <FolderIcon className="w-3.5 h-3.5 text-gray-500 shrink-0" />
                     <span className="text-xs font-medium text-gray-300 truncate">
-                      {group?.name ?? 'Ungrouped'}
+                      {name}
                     </span>
-                    <span className="text-xs text-gray-600">({items.length})</span>
+                    <span className="text-xs text-gray-600">({all.length})</span>
                     {/* A collapsed folder must still show it has picks inside. */}
                     {isCollapsed && selectedHere > 0 && (
                       <span className="text-xs text-blue-400">{selectedHere} selected</span>
@@ -394,8 +486,11 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
                 {!isCollapsed && items.map((profile) => (
                   <label
                     key={profile.id}
+                    title="Double-click to connect"
+                    onDoubleClick={() => void handleConnect([profile.id!])}
+                    style={{ paddingLeft: 16 + depth * 16 }}
                     className={clsx(
-                      'flex items-center gap-3 px-4 py-2.5 cursor-pointer border-b border-gray-700/50',
+                      'flex items-center gap-3 pr-4 py-2.5 cursor-pointer border-b border-gray-700/50',
                       selected.has(profile.id!) ? 'bg-blue-950/40' : 'hover:bg-gray-700/50'
                     )}
                   >
@@ -413,7 +508,22 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
                       <ServerIcon className="w-4 h-4 text-blue-400 shrink-0" />
                     )}
                     <div className="min-w-0 flex-1">
-                      <div className="text-sm text-gray-100 truncate">{profile.name}</div>
+                      <div className="flex items-center gap-2 text-sm text-gray-100">
+                        <span className="truncate">{profile.name}</span>
+                        {servers[profile.id!] && shownState(servers[profile.id!]) !== 'off' && (
+                          <HealthBadge state={shownState(servers[profile.id!])} compact />
+                        )}
+                        {profile.details.environment === 'production' && (
+                          <span className="px-1.5 rounded text-[10px] bg-red-900/60 text-red-200">
+                            Production
+                          </span>
+                        )}
+                        {profile.details.company && (
+                          <span className="text-xs text-gray-400 truncate">
+                            {profile.details.company}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-gray-500 truncate">
                         {profile.transport === 'serial' ? (
                           <>
@@ -430,6 +540,8 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
                         ) : (
                           <>
                             {profile.username}@{profile.host}:{profile.port}
+                            {profile.route?.kind === 'ssm' && ' through Session Manager'}
+                            {profile.route?.kind === 'jump' && ' through a jump host'}
                             <span className="ml-2 uppercase tracking-wide">
                               {profile.authMethod}
                             </span>
@@ -441,6 +553,23 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
                       </div>
                     </div>
                     <button
+                      onClick={(event) => {
+                        event.preventDefault()
+                        void saveProfile({ ...profile, favorite: !profile.favorite })
+                      }}
+                      onDoubleClick={(event) => event.stopPropagation()}
+                      aria-pressed={profile.favorite}
+                      title={profile.favorite ? 'Remove from favourites' : 'Add to favourites'}
+                      className="p-1 rounded text-gray-500 hover:text-amber-300 hover:bg-gray-700"
+                    >
+                      {profile.favorite ? (
+                        <StarSolid className="w-4 h-4 text-amber-300" />
+                      ) : (
+                        <StarIcon className="w-4 h-4" />
+                      )}
+                    </button>
+                    <button
+                      onDoubleClick={(event) => event.stopPropagation()}
                       onClick={(event) => {
                         event.preventDefault()
                         setEditingProfile(profile)
@@ -549,7 +678,7 @@ export default function ProfileSelector({ onClose, onConnected }: ProfileSelecto
               Cancel
             </button>
             <button
-              onClick={handleConnect}
+              onClick={() => void handleConnect()}
               disabled={selected.size === 0 || connecting}
               className="px-3 py-1.5 text-sm rounded bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed"
             >

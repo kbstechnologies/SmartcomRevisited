@@ -35,6 +35,11 @@ import AssistantSettings from './AssistantSettings'
 import TldrPanel from './TldrPanel'
 import ScratchPad from './ScratchPad'
 import QuickConnectDialog from './QuickConnectDialog'
+import AwsPanel from './AwsPanel'
+import SyncPanel from './files/SyncPanel'
+import AutomationPanel from './automation/AutomationPanel'
+import ServersPanel from './servers/ServersPanel'
+import ProfileForm from './ProfileForm'
 
 /** Side panel width limits, in pixels. 384 matches the previous fixed w-96. */
 const MIN_PANEL_WIDTH = 240
@@ -355,6 +360,13 @@ export default function Layout() {
       {activeDialog === 'passwords' && <PasswordManager onClose={() => setActiveDialog(null)} />}
       {activeDialog === 'about' && <AboutDialog onClose={() => setActiveDialog(null)} />}
       {activeDialog === 'cloud' && <CloudAccountPanel onClose={() => setActiveDialog(null)} />}
+      {activeDialog === 'aws' && <AwsPanel onClose={() => setActiveDialog(null)} />}
+      {activeDialog === 'servers' && <ServersPanel onClose={() => setActiveDialog(null)} />}
+      {activeDialog === 'automation' && <AutomationPanel onClose={() => setActiveDialog(null)} />}
+      {activeDialog === 'sync' && <SyncPanel onClose={() => setActiveDialog(null)} />}
+      {activeDialog === 'new-connection' && (
+        <ProfileForm onClose={() => setActiveDialog(null)} onSave={() => setActiveDialog(null)} />
+      )}
       {activeDialog === 'quick-connect' && <QuickConnectDialog onClose={() => setActiveDialog(null)} />}
       {showAssistantSettings && (
         <AssistantSettings onClose={() => setShowAssistantSettings(false)} />

@@ -1,4 +1,4 @@
-import { Client } from 'ssh2'
+import { Client, type ConnectConfig } from 'ssh2'
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
   buildInstallCommand,
@@ -34,6 +34,9 @@ const profile: Profile = ProfileSchema.parse({
   username: USER,
   authMethod: 'password',
 })
+
+/** Straight to ssh2: the container is disposable and its key changes each build. */
+const dial = { connect: (client: Client, config: ConnectConfig) => void client.connect(config) }
 
 async function canReach(): Promise<boolean> {
   const net = await import('net')
@@ -151,7 +154,7 @@ describe('against a live SSH server', () => {
     // Clean slate so the assertions below mean something.
     await execWith({ password: PASSWORD }, 'rm -f ~/.ssh/authorized_keys')
 
-    const first = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey)
+    const first = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey, dial)
     expect(first.success).toBe(true)
     expect(first.status).toBe('installed')
 
@@ -167,7 +170,7 @@ describe('against a live SSH server', () => {
     expect(perms.split('\n').map((l) => l.trim())).toEqual(['700', '600'])
 
     // Re-running must not duplicate the entry.
-    const second = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey)
+    const second = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey, dial)
     expect(second.success).toBe(true)
     expect(second.status).toBe('already-present')
 
@@ -192,7 +195,7 @@ describe('against a live SSH server', () => {
 
     await execWith({ password: PASSWORD }, 'rm -f ~/.ssh/authorized_keys')
 
-    const installed = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey)
+    const installed = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey, dial)
     expect(installed.success).toBe(true)
     expect(installed.status).toBe('installed')
 
@@ -229,7 +232,7 @@ describe('against a live SSH server', () => {
     expect(derived.fingerprint).toBe(generated.fingerprint)
 
     await execWith({ password: PASSWORD }, 'rm -f ~/.ssh/authorized_keys')
-    const installed = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey)
+    const installed = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey, dial)
     expect(installed.success).toBe(true)
 
     const whoami = await execWith(
@@ -244,7 +247,7 @@ describe('against a live SSH server', () => {
     const generated = await generateKeyPair({ type: 'ed25519', passphrase: 'needed' })
 
     await execWith({ password: PASSWORD }, 'rm -f ~/.ssh/authorized_keys')
-    await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey)
+    await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey, dial)
 
     // Without the passphrase ssh2 cannot use the key, and the failure must be
     // an error rather than a silent fallback to some other auth method.
@@ -273,7 +276,7 @@ describe('against a live SSH server', () => {
     expect(derived.fingerprint).toBe(generated.fingerprint)
 
     await execWith({ password: PASSWORD }, 'rm -f ~/.ssh/authorized_keys')
-    const installed = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey)
+    const installed = await installPublicKeyViaPassword(profile, PASSWORD, generated.publicKey, dial)
     expect(installed.success).toBe(true)
 
     const whoami = await execWith(

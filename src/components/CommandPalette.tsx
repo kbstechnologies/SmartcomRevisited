@@ -33,7 +33,8 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
     activeSessionId,
     sessions,
     broadcastInput,
-    setActiveDialog
+    setActiveDialog,
+    openSync
   } = useStore()
 
   const [query, setQuery] = useState('')
@@ -248,13 +249,103 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
     },
 
     {
+      id: 'servers',
+      title: 'Servers',
+      description: 'Health, inventory, services, logs and alerts',
+      category: 'profiles' as const,
+      action: () => {
+        onClose()
+        setActiveDialog('servers')
+      },
+      icon: (
+        <div className="w-8 h-8 bg-green-700 rounded-lg flex items-center justify-center text-lg">♥</div>
+      )
+    },
+
+    {
+      id: 'vscode-folder',
+      title: 'Open a Local Folder in VS Code',
+      description: 'A folder on this computer. For a server, see VS Code and tunnels under Servers',
+      category: 'profiles' as const,
+      action: () => {
+        onClose()
+        void window.electronAPI.invoke('vscode:open-local')
+      },
+      icon: (
+        <div className="w-8 h-8 bg-sky-700 rounded-lg flex items-center justify-center text-lg">⌨</div>
+      )
+    },
+
+    {
+      id: 'lock',
+      title: 'Lock SmartCOM',
+      description: 'Hides everything until your passphrase. Set one under Settings, Security',
+      category: 'profiles' as const,
+      action: () => {
+        onClose()
+        void window.electronAPI.invoke('lock:lock').then((response) => {
+          if (!response.success) setActiveDialog('settings')
+        })
+      },
+      icon: (
+        <div className="w-8 h-8 bg-gray-600 rounded-lg flex items-center justify-center text-lg">🔒</div>
+      )
+    },
+
+    {
+      id: 'automation',
+      title: 'Automation',
+      description: 'Tasks, schedules and what they did',
+      category: 'profiles' as const,
+      action: () => {
+        onClose()
+        setActiveDialog('automation')
+      },
+      icon: (
+        <div className="w-8 h-8 bg-purple-700 rounded-lg flex items-center justify-center text-lg">⏱</div>
+      )
+    },
+
+    {
+      id: 'sync',
+      title: 'Compare and Sync Folders',
+      description: 'Between this computer and servers, or between two servers',
+      category: 'profiles' as const,
+      action: () => {
+        onClose()
+        openSync(null)
+      },
+      icon: (
+        <div className="w-8 h-8 bg-teal-600 rounded-lg flex items-center justify-center">
+          <span className="text-lg">⇄</span>
+        </div>
+      )
+    },
+
+    {
+      id: 'aws',
+      title: 'AWS',
+      description: 'Sign in to AWS accounts and add their servers',
+      category: 'profiles' as const,
+      action: () => {
+        onClose()
+        setActiveDialog('aws')
+      },
+      icon: (
+        <div className="w-8 h-8 bg-orange-600 rounded-lg flex items-center justify-center text-xs font-bold">
+          AWS
+        </div>
+      )
+    },
+
+    {
       id: 'new-profile',
       title: 'New Connection Profile',
       description: 'Create a new SSH connection profile',
       category: 'profiles' as const,
       action: () => {
         onClose()
-        // This would trigger the profile form
+        setActiveDialog('new-connection')
       },
       icon: (
         <div className="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center">

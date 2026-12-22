@@ -25,3 +25,16 @@ services:
     depends_on: [smartcom-test]
     ports:
       - '2224:22'
+
+  # Has systemd, services and sudo. Port 2225. systemd needs to mount its own
+  # control groups, hence the capability; it is reachable from this machine only.
+  smartcom-systemd:
+    build: ./systemd
+    image: smartcom-test-systemd
+    container_name: smartcom-systemd
+    cgroup: private
+    cap_add: [SYS_ADMIN]
+    security_opt: ['apparmor=unconfined']
+    tmpfs: [/run, /tmp]
+    ports:
+      - '127.0.0.1:2225:22'

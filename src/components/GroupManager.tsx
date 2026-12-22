@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { XMarkIcon, PlusIcon, TrashIcon } from '@heroicons/react/24/outline'
 import { useStore } from '../store/useStore'
+import { groupTree, withDescendants } from '../lib/groupTree'
 
 interface GroupManagerProps {
   onClose: () => void
@@ -42,7 +43,7 @@ export default function GroupManager({ onClose }: GroupManagerProps) {
   const remove = (id: string, name: string) => {
     const count = profiles.filter((p) => p.groupId === id).length
     const message = count
-      ? `Delete group "${name}"? Its ${count} connection(s) become ungrouped — they are not deleted.`
+      ? `Delete group "${name}"? Its ${count} connection(s) move up a level — they are not deleted.`
       : `Delete group "${name}"?`
     if (!window.confirm(message)) return
     void run(() => deleteConnectionGroup(id))
@@ -86,8 +87,12 @@ export default function GroupManager({ onClose }: GroupManagerProps) {
             </p>
           )}
 
-          {groups.map((group) => (
-            <div key={group.id} className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-gray-700/50">
+          {groupTree(groups).map(({ group, depth }) => (
+            <div
+              key={group.id}
+              style={{ paddingLeft: 8 + depth * 18 }}
+              className="flex items-center gap-2 pr-2 py-1.5 rounded hover:bg-gray-700/50"
+            >
               <input
                 value={group.name}
                 onChange={(event) =>
@@ -95,6 +100,25 @@ export default function GroupManager({ onClose }: GroupManagerProps) {
                 }
                 className={inputClass}
               />
+              <select
+                aria-label={`Put ${group.name} inside`}
+                value={group.parentId ?? ''}
+                onChange={(event) =>
+                  void run(() =>
+                    saveConnectionGroup({ ...group, parentId: event.target.value || undefined })
+                  )
+                }
+                className={`${inputClass} !w-36`}
+              >
+                <option value="">Top level</option>
+                {groupTree(groups)
+                  .filter((node) => !withDescendants(group.id!, groups).has(node.group.id!))
+                  .map((node) => (
+                    <option key={node.group.id} value={node.group.id}>
+                      In {node.path}
+                    </option>
+                  ))}
+              </select>
               <span className="text-xs text-gray-500 whitespace-nowrap">
                 {profiles.filter((p) => p.groupId === group.id).length}
               </span>

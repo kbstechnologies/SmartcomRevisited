@@ -1,5 +1,6 @@
 import {
   ArrowDownTrayIcon,
+  ArrowPathIcon,
   DocumentDuplicateIcon,
   FolderOpenIcon,
 } from '@heroicons/react/24/outline'
@@ -15,6 +16,7 @@ interface Props {
   /** True while the duplicate is being opened — connecting is not instant. */
   duplicating: boolean
   onDuplicate: () => void
+  onReconnect: () => void
   onDownloadFile: () => void
   onBrowseFiles: () => void
   /** True when this session already has a file browser open. */
@@ -41,6 +43,7 @@ export default function SessionTabMenu({
   y,
   duplicating,
   onDuplicate,
+  onReconnect,
   onDownloadFile,
   onBrowseFiles,
   browsing,
@@ -74,6 +77,17 @@ export default function SessionTabMenu({
         <DocumentDuplicateIcon className="w-3.5 h-3.5 shrink-0" />
         {duplicating ? 'Duplicating…' : 'Duplicate tab'}
       </button>
+
+      {isSsh && !connected && (
+        <button
+          type="button"
+          onClick={onReconnect}
+          className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left text-gray-200 hover:bg-gray-700"
+        >
+          <ArrowPathIcon className="w-3.5 h-3.5 shrink-0" />
+          Reconnect now
+        </button>
+      )}
 
       {/* Browsing first: it is the one you want when you do not already know
           the path, which is most of the time. "Download file…" stays for when

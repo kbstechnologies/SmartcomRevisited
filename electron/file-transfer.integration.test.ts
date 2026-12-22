@@ -5,6 +5,7 @@ import { Client } from 'ssh2'
 import { beforeAll, afterAll, describe, expect, it } from 'vitest'
 import { MacroSchema, type Macro } from '../src/shared/types'
 import { SSHManager } from './ssh-manager'
+import { HostKeyStore } from './host-keys'
 
 /**
  * Transfers against the container in ../test-server, which runs a real
@@ -110,6 +111,11 @@ describe('file transfer against a live SFTP server', () => {
       return
     }
     manager = new SSHManager('/tmp/logs')
+    // The container's key changes with each build, so it is accepted afresh.
+    manager.setHostKeys(
+      new HostKeyStore(path.join(transferRoot, '..', `host-keys-${process.pid}.json`)),
+      async () => true
+    )
     manager.setTransferDirProvider(() => transferRoot)
   })
 

@@ -1,0 +1,8 @@
+[Unit]
+Description=Always fails
+
+[Service]
+ExecStart=/bin/false
+
+[Install]
+WantedBy=multi-user.target

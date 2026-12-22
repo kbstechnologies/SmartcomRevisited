@@ -2,11 +2,15 @@ import { clsx } from 'clsx'
 import {
   ServerIcon,
   DocumentTextIcon,
+  FolderIcon,
   FolderOpenIcon,
   SignalIcon,
 } from '@heroicons/react/24/outline'
 import { useStore } from '../store/useStore'
+import { useServers } from '../store/useServers'
+import HealthBadge, { ORDER, shownState } from './servers/HealthBadge'
 import { sessionLabel } from '@shared/session-title'
+import { sftpPaneId } from '@shared/sftp'
 
 const STATUS_TEXT: Record<string, { text: string; color: string }> = {
   connected: { text: 'Connected', color: 'text-green-400' },
@@ -22,6 +26,16 @@ export default function StatusBar() {
   const broadcastInput = useStore((state) => state.broadcastInput)
   const layoutMode = useStore((state) => state.layoutMode)
 
+  const setActiveDialog = useStore((state) => state.setActiveDialog)
+  const servers = useServers((state) => state.servers)
+  const allAlerts = useServers((state) => state.alerts)
+  const alerts = allAlerts.filter((alert) => !alert.resolvedAt)
+  const states = Object.values(servers).map(shownState)
+  const watched = states.some((state) => state !== 'off')
+  const worst = ORDER.find((state) => states.includes(state)) ?? 'off'
+  const isDetached = useStore((state) => state.isDetachedWindow)
+  const openSftpPane = useStore((state) => state.openSftpPane)
+  const setPaneToFocus = useStore((state) => state.setPaneToFocus)
   const toggleSessionLog = useStore((state) => state.toggleSessionLog)
   const revealSessionLog = useStore((state) => state.revealSessionLog)
 
@@ -62,6 +76,45 @@ export default function StatusBar() {
           <span className="truncate">{logPath.split(/[\\/]/).pop()}</span>
         </button>
       )}
+
+      {!isDetached && (
+        <button
+          onClick={() => setActiveDialog('automation')}
+          title="Tasks and schedules"
+          className="px-2 py-0.5 rounded border bg-gray-700 border-gray-600 hover:bg-gray-600 text-gray-300 transition-colors"
+        >
+          Automation
+        </button>
+      )}
+      {!isDetached && (
+        <button
+          onClick={() => setActiveDialog('servers')}
+          title="Health, inventory, services and alerts"
+          className="flex items-center gap-1 px-2 py-0.5 rounded border bg-gray-700 border-gray-600 hover:bg-gray-600 text-gray-300 transition-colors"
+        >
+          {watched && <HealthBadge state={worst} compact />}
+          {alerts.length === 0
+            ? 'Servers'
+            : `${alerts.length} alert${alerts.length === 1 ? '' : 's'}`}
+        </button>
+      )}
+
+      {activeSession?.status === 'connected' &&
+        (activeSession.transport ?? 'ssh') === 'ssh' &&
+        !isDetached && (
+          <button
+            onClick={() =>
+              void openSftpPane(activeSession.id).then(() =>
+                setPaneToFocus(sftpPaneId(activeSession.id))
+              )
+            }
+            title={`Browse files on ${activeSession.profileName}`}
+            className="flex items-center gap-1 px-2 py-0.5 rounded border bg-gray-700 border-gray-600 hover:bg-gray-600 text-gray-300 transition-colors"
+          >
+            <FolderIcon className="w-3.5 h-3.5" />
+            Files
+          </button>
+        )}
 
       {/* PuTTY-style one-click session logging for the focused terminal */}
       <button

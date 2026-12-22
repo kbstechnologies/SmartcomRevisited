@@ -20,6 +20,8 @@ export interface SftpEntry {
   size: number
   /** ISO 8601, or null where the host reported no modification time. */
   modifiedAt: string | null
+  /** Permission bits, where the host reports them. */
+  mode?: number
 }
 
 export interface SftpListing {

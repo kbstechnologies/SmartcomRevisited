@@ -11,6 +11,8 @@ import { existsSync, mkdtempSync } from 'fs'
 import { tmpdir } from 'os'
 import { basename, join } from 'path'
 import { DatabaseManager } from '../electron/database'
+import { TaskSchema, type SavedTask, type TaskRun } from '../src/shared/automation'
+import { MonitorConfigSchema } from '../src/shared/monitor'
 import { ProfileSchema, ConnectionBundleSchema, MacroSchema } from '../src/shared/types'
 
 const results: string[] = []
@@ -523,6 +525,152 @@ app.on('ready', () => {
     assert(left.length === 1, `un-starring one removed ${2 - left.length}`)
     assert(left[0].sourceMacroId === second.id, 'un-starred the wrong favourite')
     return 'name collisions kept apart'
+  })
+
+  check('routes, favourites and server details round trip', () => {
+    const route = { kind: 'ssm', awsProfile: 'work', region: 'us-east-1', instanceId: 'i-0123456789abcdef0' }
+    const saved = db.saveProfile(
+      ProfileSchema.parse({
+        name: 'ssm-host', host: 'i-0123456789abcdef0', username: 'ubuntu', favorite: true, route,
+        details: { company: 'Acme', environment: 'production', fields: { Rack: 'B4' } },
+      })
+    )
+    const read = db.getProfile(saved.id!)!
+    assert(JSON.stringify(read.route) === JSON.stringify(route), 'route changed')
+    assert(read.favorite && read.details.fields.Rack === 'B4', 'details lost')
+    return read.details.company!
+  })
+
+  check('groups nest, refuse a loop, and move their contents up when deleted', () => {
+    const outer = db.saveConnectionGroup({ name: 'Outer', sortOrder: 0 })
+    const inner = db.saveConnectionGroup({ name: 'Inner', parentId: outer.id, sortOrder: 0 })
+    const host = db.saveProfile(
+      ProfileSchema.parse({ name: 'nested', host: 'h', username: 'u', groupId: inner.id })
+    )
+    const looped = db.saveConnectionGroup({ ...outer, parentId: inner.id })
+    assert(!looped.parentId, 'a group was put inside itself')
+
+    const bundle = db.exportConnections([host.id!])
+    assert(bundle.groups.length === 2, 'export left the outer group behind')
+    const { profileIds } = db.importConnections(ConnectionBundleSchema.parse(bundle))
+    const groups = db.listConnectionGroups()
+    const copy = groups.find((g) => g.id === db.getProfile(profileIds[0])!.groupId)!
+    assert(copy.parentId && copy.parentId !== outer.id, 'imported group not nested in its own copy')
+
+    db.deleteConnectionGroup(inner.id!)
+    assert(db.getProfile(host.id!)!.groupId === outer.id, 'server did not move up')
+    return 'nested, copied and unwound'
+  })
+
+  check('an imported jump host points at the imported copy', () => {
+    const jump = db.saveProfile(ProfileSchema.parse({ name: 'jump', host: 'j', username: 'u' }))
+    const inside = db.saveProfile(
+      ProfileSchema.parse({
+        name: 'inside', host: 'i', username: 'u', route: { kind: 'jump', hops: [jump.id!] },
+      })
+    )
+    const { profileIds } = db.importConnections(db.exportConnections([inside.id!, jump.id!]))
+    const copies = profileIds.map((id) => db.getProfile(id)!)
+    const route = copies.find((p) => p.route)!.route!
+    assert(route.kind === 'jump' && copies.some((p) => p.id === route.hops[0]), 'hop not remapped')
+    return 'hop follows the copy'
+  })
+
+  check('sync from an older version keeps the route; a cleared one is sent', () => {
+    const saved = db.saveProfile(
+      ProfileSchema.parse({
+        name: 'synced', host: 'h', username: 'u', favorite: true,
+        route: { kind: 'jump', hops: ['x'] },
+      })
+    )
+    const row = () => db.listLocalChanges(1000).find((c) => c.objectId === saved.id)!
+    const settle = () => db.markSynced([row()])
+    const { route: _r, favorite: _f, details: _d, ...old } = row().payload as Record<string, unknown>
+    settle()
+    const change = { type: 'profile' as const, objectId: saved.id!, revision: 9, deletedAt: null, updatedAt: '' }
+    db.applyRemoteChange({ ...change, payload: { ...old, name: 'renamed' } })
+    const kept = db.getProfile(saved.id!)!
+    assert(kept.name === 'renamed' && kept.route?.kind === 'jump' && kept.favorite, 'route dropped')
+
+    db.saveProfile({ ...kept, route: undefined })
+    const wire = JSON.parse(JSON.stringify(row().payload))
+    assert(wire.route === null, 'clearing the route would not reach other devices')
+    settle()
+    db.applyRemoteChange({ ...change, payload: wire })
+    assert(db.getProfile(saved.id!)!.route === undefined, 'cleared route came back')
+    return 'kept when unknown, cleared when cleared'
+  })
+
+  check('tasks, runs and past sessions are kept', () => {
+    const store = db.automation
+    const task: SavedTask = {
+      ...TaskSchema.parse({
+        name: 'Tidy',
+        action: { kind: 'commands', steps: [{ command: 'true' }] },
+      }),
+      id: 'task-1',
+    }
+    store.saveTask(task, '2026-01-01T00:00:00.000Z')
+    store.setNextRun(task.id, '2026-02-01T00:00:00.000Z')
+    const [kept] = store.tasks()
+    assert(kept.task.name === 'Tidy', 'the task was not kept')
+    assert(kept.nextRunAt === '2026-02-01T00:00:00.000Z', 'its next run was not kept')
+    const run: TaskRun = {
+      id: 'run-1',
+      taskId: task.id,
+      taskName: task.name,
+      trigger: 'manual',
+      dryRun: false,
+      status: 'running',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      servers: [],
+    }
+    store.saveRun(run)
+    store.saveRun({ ...run, status: 'success' })
+    assert(store.runs().length === 1, 'saving a run twice made two')
+    assert(store.run('run-1')?.status === 'success', 'the run was not updated')
+    store.deleteTask(task.id)
+    assert(store.tasks().length === 0, 'the task was not deleted')
+
+    const history = db.sessionHistory
+    history.started('s1', { name: 'Web', address: 'me@web' })
+    history.started('s1', { name: 'Web', address: 'me@web' })
+    history.ended('s1')
+    const raw = new Database(process.env.DB_PATH!, { readonly: true })
+    const rows = raw.prepare('SELECT ended_at FROM session_history').all() as Array<{
+      ended_at: string | null
+    }>
+    raw.close()
+    assert(rows.length === 1 && rows[0].ended_at !== null, 'a session was not recorded once')
+  })
+
+  check('health history survives saving a profile and goes with it', () => {
+    const profile = db.saveProfile(
+      ProfileSchema.parse({ name: 'Watched', host: '9.9.9.9', username: 'x' })
+    )
+    const id = profile.id!
+    const store = db.monitoring
+    store.saveConfig(id, MonitorConfigSchema.parse({ mode: 'full', intervalSeconds: 30 }))
+    for (let i = 0; i < 1000; i++) {
+      const at = new Date(1_700_000_000_000 + i * 60_000).toISOString()
+      store.addSample({ profileId: id, at, state: 'ok', findings: [], latencyMs: i })
+    }
+    db.saveProfile({ ...profile, name: 'Watched still' })
+    assert(store.servers().get(id)?.config.intervalSeconds === 30, 'saving the profile lost it')
+    assert(store.latest().get(id)?.latencyMs === 999, 'latest is not the newest')
+    const history = store.history(id, new Date(0).toISOString(), 100)
+    assert(history.length === 100, `thinned to ${history.length}`)
+    assert(history.at(-1)?.latencyMs === 999, 'thinning dropped the newest')
+    assert(history[0].latencyMs! < history[1].latencyMs!, 'not oldest first')
+
+    const alert = { id: 'x', profileId: id, profileName: 'W', key: 'cpu', message: 'm' }
+    store.saveAlert({ ...alert, severity: 'warning', openedAt: '2026-01-01' })
+    store.saveAlert({ ...alert, severity: 'critical', openedAt: '2026-01-01', resolvedAt: '2026-01-02' })
+    assert(store.alerts().length === 1, 'an update made a second alert')
+    store.prune('2027-01-01')
+    assert(store.alerts().length === 0 && store.history(id, '').length === 0, 'not pruned')
+    db.deleteProfile(id)
+    assert(!store.servers().has(id), 'kept after deletion')
   })
 
   db.close()

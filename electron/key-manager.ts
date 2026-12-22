@@ -1,4 +1,4 @@
-import { Client, utils as sshUtils } from 'ssh2'
+import { Client, utils as sshUtils, type ConnectConfig } from 'ssh2'
 import { createHash, generateKeyPair as generateKeyPairCb, type KeyObject } from 'crypto'
 import { promisify } from 'util'
 import { chmodSync, writeFileSync } from 'fs'
@@ -342,7 +342,15 @@ export function installPublicKeyOnClient(
 export function installPublicKeyViaPassword(
   profile: Profile,
   password: string,
-  publicKey: string
+  publicKey: string,
+  /**
+   * Dials the host with its identity checked. Required, because this sends the
+   * account's password: it must not go to a host nobody has identified.
+   */
+  dial: {
+    connect: (client: Client, config: ConnectConfig) => void
+    describeError?: (client: Client, error: Error) => string
+  }
 ): Promise<DeployResult> {
   return new Promise((resolve) => {
     const client = new Client()
@@ -351,15 +359,9 @@ export function installPublicKeyViaPassword(
     const finish = (result: DeployResult) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
       client.end()
       resolve(result)
     }
-
-    const timer = setTimeout(
-      () => finish({ success: false, status: 'failed', output: '', error: 'Connection timeout' }),
-      20000
-    )
 
     client.on('ready', async () => {
       const result = await installPublicKeyOnClient(client, publicKey)
@@ -367,15 +369,28 @@ export function installPublicKeyViaPassword(
     })
 
     client.on('error', (err) =>
-      finish({ success: false, status: 'failed', output: '', error: err.message })
+      finish({
+        success: false,
+        status: 'failed',
+        output: '',
+        error: dial.describeError?.(client, err) ?? err.message,
+      })
     )
 
-    client.connect({
-      host: profile.host,
-      port: profile.port,
-      username: profile.username,
-      password,
-      readyTimeout: 15000,
-    })
+    try {
+      dial.connect(client, {
+        host: profile.host,
+        port: profile.port,
+        username: profile.username,
+        password,
+      })
+    } catch (error) {
+      finish({
+        success: false,
+        status: 'failed',
+        output: '',
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   })
 }

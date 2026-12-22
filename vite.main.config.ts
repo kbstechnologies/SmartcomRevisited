@@ -23,6 +23,10 @@ export default defineConfig({
         'electron',
         'better-sqlite3',
         'ssh2',
+        'ws',
+        /^@aws-sdk\//,
+        /^@smithy\//,
+        /^@aws-crypto\//,
         'serialport',
         '@serialport/bindings-cpp',
         // node-pty finds `pty.node` — and on Windows `conpty.dll`, OpenConsole

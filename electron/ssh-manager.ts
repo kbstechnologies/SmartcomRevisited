@@ -45,6 +45,13 @@ import {
 } from './file-transfer'
 import { checkLocalShell, localShellEnv } from './local-shells'
 import { LocalRunner, splitArgs } from './local-run'
+import {
+  createHostVerifier,
+  hostIdentity,
+  type HostKeyPrompt,
+  type HostKeyStore,
+} from './host-keys'
+import { openRoute, type OpenRoute, type RouteDeps } from './ssh-route'
 
 // Simple UUID v4 generator
 const uuidv4 = (): string => {
@@ -199,6 +206,12 @@ export interface SSHSession extends EventEmitter {
   /** Present only on local-shell sessions. */
   pty?: { kill: () => void }
   log?: SessionLog
+  /** Jump hosts and tunnels opened for this session, closed along with it. */
+  route?: OpenRoute
+  /** Pending automatic reconnect. */
+  reconnectTimer?: NodeJS.Timeout
+  /** SSH only: dials again, keeping this session's tab and history. */
+  reconnect?: () => void
 }
 
 /** Lets the macro engine look up call targets without importing the database. */
@@ -253,6 +266,34 @@ export function buildScriptCommand(options: {
   const withArgs = options.args ? `${invocation} ${options.args}` : invocation
   return options.cleanup === false ? withArgs : `${withArgs}; rm -f ${quoted}`
 }
+
+/** A question only the person can answer: an MFA code, a Duo choice. */
+export interface AuthQuestion {
+  title: string
+  message?: string
+  prompts: Array<{ label: string; secret: boolean }>
+}
+/** Null means they cancelled. */
+export type AuthPrompt = (question: AuthQuestion) => Promise<string[] | null>
+
+/** Waits before each automatic reconnect. */
+const RECONNECT_DELAYS_S = [2, 5, 10, 20, 30, 60, 60, 60]
+/** A connection up this long has recovered, and earns a full set of attempts. */
+const STEADY_AFTER_MS = 60_000
+
+/**
+ * A failure that trying again cannot fix: a rejected sign-in, an unknown host
+ * key, a question with nobody to answer it. Repeating a rejected password is
+ * how accounts get locked.
+ */
+export class FinalConnectError extends Error {}
+
+export const isFinal = (error: unknown): boolean =>
+  error instanceof FinalConnectError ||
+  (error instanceof Error && isFinal((error as { cause?: unknown }).cause))
+
+/** Most keyboard-interactive rounds started in one connect. */
+const MAX_INTERACTIVE_ROUNDS = 3
 
 /** Resolves a managed key id to decrypted key material at connect time. */
 export type PrivateKeyProvider = (
@@ -324,7 +365,6 @@ class ExitSignal extends Error {
 
 export class SSHManager extends EventEmitter {
   private sessions = new Map<string, SSHSession>()
-  private keepaliveIntervals = new Map<string, NodeJS.Timeout>()
   private cancelledRuns = new Set<string>()
   /**
    * The macro currently running on each session, keyed by session id.
@@ -508,6 +548,7 @@ export class SSHManager extends EventEmitter {
       isSymlink: boolean
       size: number
       modifiedAt: string | null
+      mode?: number
     }>
   }> {
     const session = this.sessions.get(sessionId)
@@ -548,6 +589,7 @@ export class SSHManager extends EventEmitter {
             modifiedAt: item.attrs?.mtime
               ? new Date(item.attrs.mtime * 1000).toISOString()
               : null,
+            mode: item.attrs?.mode === undefined ? undefined : item.attrs.mode & 0o7777,
           }
         })
       )
@@ -561,6 +603,54 @@ export class SSHManager extends EventEmitter {
       })
 
       return { path: resolved, entries }
+    } finally {
+      sftp.end()
+    }
+  }
+
+  /**
+   * Lends one SFTP channel to `work` as a plain `readdir`, then closes it.
+   *
+   * For walking a folder before downloading it whole: a deep tree is hundreds
+   * of listings, and opening a channel for each would be most of the time
+   * spent. The attributes are the link's own (`readdir` does not follow), so
+   * the walker can tell a link from what it points at and skip it.
+   */
+  async withRemoteReaddir<T>(
+    sessionId: string,
+    work: (
+      readdir: (remotePath: string) => Promise<
+        Array<{ name: string; isDirectory: boolean; isSymlink: boolean; size: number }>
+      >
+    ) => Promise<T>
+  ): Promise<T> {
+    const session = this.sessions.get(sessionId)
+    if (!session) throw new Error('Session not found')
+
+    const sftp = await this.openSftp(session)
+
+    const readdir = (remotePath: string) =>
+      new Promise<Array<{ name: string; isDirectory: boolean; isSymlink: boolean; size: number }>>(
+        (resolve, reject) => {
+          sftp.readdir(remotePath, (err: Error | undefined, list: any[]) => {
+            if (err) {
+              reject(new Error(`Cannot open ${remotePath}: ${err.message}`))
+              return
+            }
+            resolve(
+              (list ?? []).map((item) => ({
+                name: String(item.filename),
+                isDirectory: Boolean(item.attrs?.isDirectory?.()),
+                isSymlink: Boolean(item.attrs?.isSymbolicLink?.()),
+                size: Number(item.attrs?.size ?? 0),
+              }))
+            )
+          })
+        }
+      )
+
+    try {
+      return await work(readdir)
     } finally {
       sftp.end()
     }
@@ -858,6 +948,292 @@ export class SSHManager extends EventEmitter {
     if (options.format) this.defaultLogFormat = options.format
   }
 
+  private hostKeys: { store: HostKeyStore; prompt?: HostKeyPrompt } | null = null
+  /** Why a client's host key was refused; ssh2's own message does not say. */
+  private refusals = new WeakMap<Client, string>()
+
+  private authPrompt: AuthPrompt | null = null
+  private routes: Pick<RouteDeps, 'getProfile'> & {
+    openSsm: (
+      route: Parameters<RouteDeps['openSsm']>[0],
+      port: number,
+      options: { interactive: boolean }
+    ) => ReturnType<RouteDeps['openSsm']>
+  } = {
+    getProfile: () => null,
+    openSsm: async () => {
+      throw new Error('AWS connections are not available')
+    },
+  }
+  private reconnectEnabled: () => boolean = () => false
+  /** Milliseconds between keepalives; 0 turns them off. */
+  private keepaliveMs: () => number = () => 30000
+
+  setAuthPrompt(prompt: AuthPrompt) {
+    this.authPrompt = prompt
+  }
+
+  setRoutes(routes: typeof this.routes) {
+    this.routes = routes
+  }
+
+  setAutoReconnect(provider: () => boolean) {
+    this.reconnectEnabled = provider
+  }
+
+  setKeepalive(provider: () => number) {
+    this.keepaliveMs = provider
+  }
+
+  /**
+   * Chooses each authentication method in turn, and answers the server's own
+   * questions (keyboard-interactive: MFA codes, Duo).
+   *
+   * Written out rather than left to ssh2 for one reason: a stored password is
+   * offered once. ssh2 would send it as a password and then again as the answer
+   * to a "Password:" question, and two failures per attempt locks accounts out.
+   */
+  private authentication(
+    client: Client,
+    config: ConnectConfig,
+    ask: AuthPrompt | null,
+    waiting: (person: boolean) => void
+  ): Partial<ConnectConfig> {
+    const target = `${config.username ?? ''}@${config.host ?? ''}`
+    let methods = [
+      ...(config.password !== undefined ? ['password'] : []),
+      ...(config.privateKey !== undefined ? ['publickey'] : []),
+      ...(config.agent !== undefined ? ['agent'] : []),
+    ]
+    let passwordUnused = config.password !== undefined
+    let started = false
+    let rounds = 0
+
+    const answer = async (
+      name: string,
+      instructions: string,
+      prompts: Array<{ prompt: string; echo?: boolean }>
+    ): Promise<string[]> => {
+      if (prompts.length === 0) return []
+      if (
+        passwordUnused &&
+        prompts.length === 1 &&
+        !prompts[0].echo &&
+        /passw/i.test(prompts[0].prompt)
+      ) {
+        passwordUnused = false
+        return [String(config.password)]
+      }
+      if (!ask) {
+        throw new FinalConnectError(`${target} needs someone to answer a sign-in question.`)
+      }
+
+      waiting(true)
+      try {
+        const answers = await ask({
+          title: name || `Sign in to ${target}`,
+          message: instructions || (name ? target : undefined),
+          prompts: prompts.map(({ prompt, echo }) => ({ label: prompt.trim(), secret: !echo })),
+        })
+        if (!answers) throw new FinalConnectError('Sign-in was cancelled')
+        return answers
+      } finally {
+        waiting(false)
+      }
+    }
+
+    client.on('keyboard-interactive', (name, instructions, _language, prompts, finish) => {
+      answer(name, instructions, prompts).then(finish, (error: Error) => {
+        client.emit('error', error)
+        client.destroy()
+      })
+    })
+
+    return {
+      tryKeyboard: true,
+      authHandler: ((left: string[] | null) => {
+        if (!started) {
+          started = true
+          return 'none'
+        }
+        // A method the server is not offering yet stays available: after a key
+        // is accepted it may go on to ask for the password.
+        const next = methods.find(
+          (method) => !left || left.includes(method === 'agent' ? 'publickey' : method)
+        )
+        if (next) {
+          methods = methods.filter((method) => method !== next)
+          if (next === 'password') passwordUnused = false
+          return next
+        }
+        const interactive = (ask || passwordUnused) && rounds < MAX_INTERACTIVE_ROUNDS
+        if (interactive && left?.includes('keyboard-interactive')) {
+          rounds++
+          return 'keyboard-interactive'
+        }
+        return false
+      }) as unknown as ConnectConfig['authHandler'],
+    }
+  }
+
+  /** Opens whatever lies between here and the host. */
+  openRoute(profile: Profile, interactive: boolean): Promise<OpenRoute> {
+    return openRoute(profile, {
+      getProfile: (id) => {
+        const hop = this.routes.getProfile(id)
+        return hop && resolveProfileVars(hop, this.globalVariables())
+      },
+      openSsm: (route, port) => this.routes.openSsm(route, port, { interactive }),
+      dial: (hop, via) => this.connectClient(hop, { ...via, interactive }),
+    })
+  }
+
+  /** A connection of its own, with no shell. The caller closes it. */
+  async openClient(
+    stored: Profile,
+    options: { interactive: boolean }
+  ): Promise<{ client: Client; close: () => void }> {
+    const profile = resolveProfileVars(stored, this.globalVariables())
+    const route = await this.openRoute(profile, options.interactive)
+    try {
+      const client = await this.connectClient(profile, {
+        sock: route.sock,
+        hostId: route.hostId,
+        interactive: options.interactive,
+      })
+      const close = () => {
+        client.end()
+        route.close()
+      }
+      client.once('close', () => route.close())
+      return { client, close }
+    } catch (error) {
+      route.close()
+      throw error
+    }
+  }
+
+  /** The client of an open terminal that goes to exactly this connection. */
+  liveClient(stored: Profile): Client | undefined {
+    const same = (a: Profile, b: Profile) =>
+      a.host === b.host &&
+      a.port === b.port &&
+      a.username === b.username &&
+      JSON.stringify(a.route) === JSON.stringify(b.route)
+    let profile: Profile
+    try {
+      profile = resolveProfileVars(stored, this.globalVariables())
+    } catch {
+      return undefined
+    }
+    return [...this.sessions.values()].find(
+      (session) =>
+        session.profile.id === profile.id &&
+        session.status === 'connected' &&
+        session.profile.transport === 'ssh' &&
+        same(session.profile, profile)
+    )?.client
+  }
+
+  private async connectClient(
+    profile: Profile,
+    options: { sock?: ConnectConfig['sock']; hostId?: string; interactive: boolean }
+  ): Promise<Client> {
+    const config = await this.buildConnectConfig(profile)
+    const client = new Client()
+    return new Promise((resolve, reject) => {
+      client.once('ready', () => resolve(client))
+      // Stays attached: a hop that drops later must not be an uncaught error.
+      client.on('error', (error) => reject(this.describedError(client, error)))
+      client.once('close', () => reject(new Error('The connection was closed')))
+      this.connectVerified(client, { ...config, sock: options.sock }, options)
+    })
+  }
+
+  setHostKeys(store: HostKeyStore, prompt?: HostKeyPrompt) {
+    this.hostKeys = { store, prompt }
+  }
+
+  /**
+   * The only way this app dials SSH: with the host's identity checked.
+   *
+   * ssh2 trusts any key unless given a verifier, so a missing store is an error
+   * rather than an unchecked connection. The connect timer lives here instead
+   * of in ssh2 so that it stops while the operator reads the host key question.
+   */
+  connectVerified(
+    client: Client,
+    config: ConnectConfig,
+    options: {
+      timeoutMs?: number
+      /** False when nobody is there to answer: unknown hosts are then refused. */
+      interactive?: boolean
+      /** Who is at the far end, when the address dialled does not say. */
+      hostId?: string
+    } = {}
+  ): void {
+    if (!this.hostKeys) throw new Error('Host key checking is not set up, so SSH is unavailable')
+    const { store, prompt } = this.hostKeys
+    const timeoutMs = options.timeoutMs ?? 30000
+    const hostId = options.hostId ?? hostIdentity(config.host ?? '', config.port)
+
+    let timer: NodeJS.Timeout | undefined
+    let done = false
+    const disarm = () => clearTimeout(timer)
+    const arm = () => {
+      disarm()
+      if (done) return
+      timer = setTimeout(() => {
+        client.emit('error', new Error('Timed out while connecting'))
+        client.destroy()
+      }, timeoutMs)
+    }
+    const finished = () => {
+      done = true
+      disarm()
+    }
+    client.on('ready', () => {
+      finished()
+      // SSH sends many small packets; batching them makes typing lag and files
+      // crawl. Tunnels have no such setting and are left alone.
+      client.setNoDelay(true)
+    })
+    client.on('error', finished)
+    client.on('close', finished)
+
+    arm()
+    const ask = options.interactive === false ? null : this.authPrompt
+    const keepaliveInterval = this.keepaliveMs()
+    client.connect({
+      ...config,
+      ...this.authentication(client, config, ask, (waiting) => (waiting ? disarm() : arm())),
+      readyTimeout: 0,
+      keepaliveInterval,
+      // Keeps the path open; it does not judge the host. Some network gear
+      // never answers these, and ssh2 would hang up on it after three.
+      keepaliveCountMax: Number.MAX_SAFE_INTEGER,
+      hostVerifier: createHostVerifier(store, hostId, {
+        prompt: options.interactive === false ? undefined : prompt,
+        onRefused: (message) => this.refusals.set(client, message),
+        onPrompt: (waiting) => (waiting ? disarm() : arm()),
+      }),
+    })
+  }
+
+  /** The useful form of a connect error. */
+  connectError(client: Client, error: Error): string {
+    return this.refusals.get(client) ?? error.message
+  }
+
+  private describedError(client: Client, error: Error): Error {
+    const final =
+      error instanceof FinalConnectError ||
+      this.refusals.has(client) ||
+      (error as { level?: string }).level === 'client-authentication'
+    const message = this.connectError(client, error)
+    return final ? new FinalConnectError(message) : new Error(message)
+  }
+
   /** Routes to the right transport. Everything downstream is identical. */
   async createSession(
     stored: Profile,
@@ -1126,12 +1502,12 @@ export class SSHManager extends EventEmitter {
     options: { autoLog?: boolean; transientSecret?: string } = {}
   ): Promise<string> {
     const sessionId = uuidv4()
-    const client = new Client()
+    const routed = Boolean(profile.route && profile.route.kind !== 'direct')
 
     const session: SSHSession = Object.assign(new EventEmitter(), {
       id: sessionId,
       profile,
-      client,
+      client: new Client(),
       status: 'connecting' as const,
       lastActivity: new Date(),
       createdAt: new Date(),
@@ -1140,14 +1516,101 @@ export class SSHManager extends EventEmitter {
       bracketedPaste: false,
       modeScanCarry: '',
     })
-
     this.sessions.set(sessionId, session)
 
-    try {
+    const isOpen = () => this.sessions.get(sessionId) === session
+    const note = (text: string) =>
+      this.emit('session-data', sessionId, `\r\n\x1b[90m${text}\x1b[0m\r\n`)
+    const fail = (message: string) => {
+      session.status = 'error'
+      session.error = message
+      this.emit('session-status', sessionId, 'error', message)
+    }
+
+    /** Set once a shell has opened: only a session that worked is reopened. */
+    let everReady = false
+    let attempts = 0
+
+    const retryLater = (error?: Error) => {
+      if (error && isFinal(error)) {
+        fail(`${error.message} Not reconnecting automatically.`)
+        return
+      }
+      if (attempts >= RECONNECT_DELAYS_S.length) {
+        fail(`Could not reconnect${error ? `: ${error.message}` : ''}`)
+        return
+      }
+      const seconds = RECONNECT_DELAYS_S[attempts++]
+      session.status = 'connecting'
+      this.emit('session-status', sessionId, 'connecting')
+      note(
+        `Connection lost. Reconnecting in ${seconds}s (attempt ${attempts} of ${RECONNECT_DELAYS_S.length})…`
+      )
+      session.reconnectTimer = setTimeout(() => {
+        // Nobody asked for this one, so it never raises a prompt or a push.
+        void open(false)
+      }, seconds * 1000)
+    }
+
+    const connect = async (interactive: boolean) => {
+      const client = new Client()
+      session.client = client
+      session.shell = undefined
+      session.bracketedPaste = false
+      session.modeScanCarry = ''
+
       const connectConfig = await this.buildConnectConfig(profile, options.transientSecret)
+      if (routed) {
+        note(
+          `Opening ${profile.route?.kind === 'ssm' ? 'an AWS Session Manager tunnel' : 'the jump host'}…`
+        )
+      }
+      const route = await this.openRoute(profile, interactive)
+      // Closed while the tunnel was opening: do not leave it running.
+      if (!isOpen()) {
+        route.close()
+        return
+      }
+      session.route = route
+
+      let over = false
+      /** The shell reported an exit: the person logged out, nothing was lost. */
+      let exited = false
+      let steady: NodeJS.Timeout | undefined
+
+      const ended = (error?: Error) => {
+        if (over) return
+        over = true
+        clearTimeout(steady)
+        client.end()
+        route.close()
+        if (!isOpen()) return
+
+        // A quick connection's password was used once and dropped, so there is
+        // nothing to sign in again with.
+        const canReopen = !options.transientSecret && this.reconnectEnabled()
+        if (everReady && !exited && canReopen) {
+          // The commands left in a running button must not carry on into a
+          // different shell.
+          if (this.runningMacros.has(sessionId)) {
+            this.cancelMacro(sessionId)
+            note('The button that was running has been stopped. Check how far it got.')
+          }
+          retryLater(error)
+          return
+        }
+        if (error) {
+          fail(error.message)
+        } else {
+          session.status = 'disconnected'
+          this.emit('session-status', sessionId, 'disconnected')
+        }
+        this.cleanup(sessionId)
+      }
 
       client.on('ready', () => {
         session.status = 'connected'
+        session.error = undefined
         session.lastActivity = new Date()
         this.emit('session-status', sessionId, 'connected')
 
@@ -1159,9 +1622,7 @@ export class SSHManager extends EventEmitter {
 
         client.shell({ term: 'xterm-256color', cols, rows }, (err, stream) => {
           if (err) {
-            session.status = 'error'
-            session.error = err.message
-            this.emit('session-status', sessionId, 'error', err.message)
+            fail(err.message)
             return
           }
 
@@ -1187,14 +1648,12 @@ export class SSHManager extends EventEmitter {
 
           stream.on('data', handleOutput)
           stream.stderr.on('data', handleOutput)
-
-          stream.on('close', () => {
-            session.status = 'disconnected'
-            this.emit('session-status', sessionId, 'disconnected')
-            this.cleanup(sessionId)
+          stream.on('exit', () => {
+            exited = true
           })
+          stream.on('close', () => ended())
 
-          if (options.autoLog) {
+          if (options.autoLog && !session.log) {
             try {
               this.startLogging(sessionId)
             } catch (error) {
@@ -1202,37 +1661,64 @@ export class SSHManager extends EventEmitter {
             }
           }
 
+          // A link that drops again within seconds keeps using up attempts.
+          steady = setTimeout(() => {
+            attempts = 0
+          }, STEADY_AFTER_MS)
+
           // The shell is only usable now, so startup scripts wait for this
-          // rather than the earlier 'connected' status.
-          this.emit('session-ready', sessionId)
+          // rather than the earlier 'connected' status. Once only: a script
+          // that ran at the start is not repeated because the network blinked.
+          if (!everReady) {
+            everReady = true
+            this.emit('session-ready', sessionId)
+          }
         })
-
-        this.startKeepalive(sessionId)
       })
 
-      client.on('error', (err) => {
-        session.status = 'error'
-        session.error = err.message
-        this.emit('session-status', sessionId, 'error', err.message)
-        this.cleanup(sessionId)
-      })
+      client.on('error', (error) => ended(this.describedError(client, error)))
+      client.on('close', () => ended())
 
-      client.on('close', () => {
-        if (session.status === 'connected') {
-          session.status = 'disconnected'
-          this.emit('session-status', sessionId, 'disconnected')
-        }
-        this.cleanup(sessionId)
-      })
-
-      client.connect(connectConfig)
-    } catch (error) {
-      session.status = 'error'
-      session.error = error instanceof Error ? error.message : 'Unknown error'
-      this.emit('session-status', sessionId, 'error', session.error)
+      this.connectVerified(
+        client,
+        { ...connectConfig, sock: route.sock },
+        { hostId: route.hostId, interactive }
+      )
     }
 
+    const open = (interactive: boolean) =>
+      connect(interactive).catch((reason) => {
+        session.route?.close()
+        if (!isOpen()) return
+        const error = reason instanceof Error ? reason : new Error('Unknown error')
+        if (interactive) fail(error.message)
+        else retryLater(error)
+      })
+
+    session.reconnect = () => {
+      clearTimeout(session.reconnectTimer)
+      attempts = 0
+      session.status = 'connecting'
+      this.emit('session-status', sessionId, 'connecting')
+      void open(true)
+    }
+
+    // A tunnel may wait on a browser sign-in, so its tab opens straight away
+    // and shows progress instead of holding up the click.
+    if (routed) void open(true)
+    else await open(true)
+
     return sessionId
+  }
+
+  /** Opens a dropped session again in its own tab. */
+  reconnectSession(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId)
+    if (!session?.reconnect || session.status === 'connected') return false
+    // An attempt already on its way to the host is left to finish.
+    if (session.status === 'connecting' && !session.reconnectTimer) return false
+    session.reconnect()
+    return true
   }
 
   private async buildConnectConfig(
@@ -1303,25 +1789,8 @@ export class SSHManager extends EventEmitter {
     return config
   }
 
-  private startKeepalive(sessionId: string) {
-    const session = this.sessions.get(sessionId)
-    if (!session || session.status !== 'connected') return
-    // Nothing to keep alive on a serial line or a shell on this machine.
-    if (session.profile.transport !== 'ssh') return
-
-    const interval = setInterval(() => {
-      const current = this.sessions.get(sessionId)
-      if (!current || current.status !== 'connected') {
-        clearInterval(interval)
-        this.keepaliveIntervals.delete(sessionId)
-        return
-      }
-      // ssh2 keeps the transport alive without spawning a channel.
-      const client = current.client as unknown as { ping?: () => void }
-      client.ping?.()
-    }, 30000)
-
-    this.keepaliveIntervals.set(sessionId, interval)
+  sessionLogPath(sessionId: string): string | undefined {
+    return this.sessions.get(sessionId)?.log?.path
   }
 
   closeSession(sessionId: string): boolean {
@@ -1336,16 +1805,14 @@ export class SSHManager extends EventEmitter {
       session.client?.end()
     }
     this.cleanup(sessionId)
+    this.emit('session-closed', sessionId)
     return true
   }
 
   private cleanup(sessionId: string) {
-    const interval = this.keepaliveIntervals.get(sessionId)
-    if (interval) {
-      clearInterval(interval)
-      this.keepaliveIntervals.delete(sessionId)
-    }
     this.stopLogging(sessionId)
+    clearTimeout(this.sessions.get(sessionId)?.reconnectTimer)
+    this.sessions.get(sessionId)?.route?.close()
     this.cancelledRuns.delete(sessionId)
     // A run whose session has gone cannot continue, so the lock must go with
     // it — otherwise a dropped connection leaves the id marked busy forever and
@@ -2330,19 +2797,18 @@ export class SSHManager extends EventEmitter {
     const client = new Client()
 
     let settled = false
+    let route: OpenRoute | undefined
     let finish!: (result: { success: boolean; error?: string }) => void
 
     const outcome = new Promise<{ success: boolean; error?: string }>((resolve) => {
       finish = (result) => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
         client.end()
+        route?.close()
         resolve(result)
       }
     })
-
-    const timer = setTimeout(() => finish({ success: false, error: 'Connection timeout' }), 15000)
 
     // Awaited outside the executor so a rejection here cannot be swallowed.
     try {
@@ -2352,12 +2818,18 @@ export class SSHManager extends EventEmitter {
       // fine. `resolveProfileVars` throws for a name the globals file does not
       // have, which the catch below turns into the Test result — the right
       // place for that message, since the form is already open.
-      const connectConfig = await this.buildConnectConfig(
-        resolveProfileVars(profile, this.globalVariables())
-      )
+      const resolved = resolveProfileVars(profile, this.globalVariables())
+      const connectConfig = await this.buildConnectConfig(resolved)
+      route = await this.openRoute(resolved, true)
       client.on('ready', () => finish({ success: true }))
-      client.on('error', (err) => finish({ success: false, error: err.message }))
-      client.connect(connectConfig)
+      client.on('error', (err) =>
+        finish({ success: false, error: this.connectError(client, err) })
+      )
+      this.connectVerified(
+        client,
+        { ...connectConfig, sock: route.sock },
+        { timeoutMs: 15000, hostId: route.hostId }
+      )
     } catch (error) {
       finish({
         success: false,

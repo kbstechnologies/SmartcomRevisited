@@ -85,6 +85,8 @@ export default function SessionWorkspace() {
   const loadSftpState = useStore((state) => state.loadSftpState)
   const closeSftpPane = useStore((state) => state.closeSftpPane)
   const openSftpPane = useStore((state) => state.openSftpPane)
+  const paneToFocus = useStore((state) => state.paneToFocus)
+  const setPaneToFocus = useStore((state) => state.setPaneToFocus)
 
   const [showProfileSelector, setShowProfileSelector] = useState(false)
   /** Last pane clicked in THIS window; global focus may belong to another. */
@@ -215,6 +217,14 @@ export default function SessionWorkspace() {
     setActiveSession(sessionId)
     void window.electronAPI.invoke('windows:set-active-session', { sessionId })
   }
+
+  useEffect(() => {
+    if (!paneToFocus || isDetached) return
+    focusPane(paneToFocus)
+    setPaneToFocus(null)
+    // focusPane only writes state, and is remade on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paneToFocus, isDetached])
 
   /**
    * Closing kills the shell a macro is writing into, so the run dies with it.
@@ -506,6 +516,14 @@ export default function SessionWorkspace() {
                 <BoltIcon className="w-4 h-4 mr-2" />
                 Quick Connect
               </button>
+              {!isDetached && (
+                <button
+                  onClick={() => setActiveDialog('servers')}
+                  className="inline-flex items-center px-3 py-2 ml-2 rounded bg-gray-700 text-gray-200 hover:bg-gray-600 border border-gray-600"
+                >
+                  Servers
+                </button>
+              )}
               {!isDetached && <RecentConnectionsPanel />}
             </div>
           </div>
@@ -625,6 +643,10 @@ export default function SessionWorkspace() {
               y={tabMenu.y}
               duplicating={duplicatingId === session.id}
               onDuplicate={() => void handleDuplicate(session.id)}
+              onReconnect={() => {
+                setTabMenu(null)
+                void window.electronAPI.invoke('sessions:reconnect', { sessionId: session.id })
+              }}
               onDownloadFile={() => {
                 // The menu closes first: the dialog owns the screen from here,
                 // and leaving a context menu floating over a modal is the kind

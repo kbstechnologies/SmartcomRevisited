@@ -1,0 +1,9 @@
+[Unit]
+Description=SmartCOM demo service
+
+[Service]
+ExecStart=/bin/sh -c "while true; do echo tick; sleep 1; done"
+ExecReload=/bin/true
+
+[Install]
+WantedBy=multi-user.target

@@ -25,6 +25,7 @@ import type { GlobalVar, GlobalVarProblem } from '@shared/global-vars'
 import type { TldrCacheStatus, TldrPage, TldrPlatform, TldrSearchResult } from '@shared/tldr'
 import type { CloudDevice, CloudState, SyncStatus } from '@shared/cloud'
 import type { SftpListing, SftpQueueState } from '@shared/sftp'
+import type { Place } from '@shared/files'
 import { parseQuickTarget, type QuickConnectSpec } from '@shared/quick-connect'
 import {
   LEGACY_QUICK_RECENT_KEY,
@@ -124,6 +125,11 @@ export type AppDialog =
   | 'passwords'
   | 'cloud'
   | 'quick-connect'
+  | 'new-connection'
+  | 'aws'
+  | 'sync'
+  | 'servers'
+  | 'automation'
   | null
 
 /**
@@ -328,6 +334,12 @@ interface AppStore {
   setPendingConfirm: (request: PendingConfirmRequest | null) => void
   submitMacroConfirm: (requestId: string, confirmed: boolean) => Promise<void>
   setActiveDialog: (dialog: AppDialog) => void
+  /** The folder a comparison was opened from, if any. */
+  syncFrom: Place | null
+  /** A pane something outside the workspace asked to see; the workspace clears it. */
+  paneToFocus: string | null
+  setPaneToFocus: (paneId: string | null) => void
+  openSync: (from: Place | null) => void
   setSessionPlacement: (placement: Record<string, number>) => void
   setDetachedWindow: (detached: boolean) => void
   loadSessionPlacement: () => Promise<void>
@@ -364,11 +376,14 @@ interface AppStore {
   openSftpPane: (sessionId: string) => Promise<void>
   closeSftpPane: (sessionId: string) => Promise<void>
   sftpList: (sessionId: string, path: string) => Promise<SftpListing>
-  /** Opens the folder picker, then queues. Throws if cancelled or refused. */
+  /**
+   * Opens the folder picker, then queues. Folders are walked on the host and
+   * confirmed first. Throws if cancelled or refused.
+   */
   sftpEnqueue: (
     sessionId: string,
-    files: Array<{ remotePath: string; name: string; size: number }>
-  ) => Promise<{ queued: number; directory: string }>
+    files: Array<{ remotePath: string; name: string; size: number; isDirectory?: boolean }>
+  ) => Promise<{ queued: number; directory: string; folders?: number }>
   /** Picks or takes local files and folders, confirms, then queues. Throws if cancelled. */
   sftpUpload: (
     sessionId: string,
@@ -724,6 +739,10 @@ const useStore = create<AppStore>((set, get) => ({
   setPendingConfirm: (pendingConfirm) => set({ pendingConfirm }),
 
   setActiveDialog: (activeDialog) => set({ activeDialog }),
+  syncFrom: null,
+  paneToFocus: null,
+  setPaneToFocus: (paneToFocus) => set({ paneToFocus }),
+  openSync: (syncFrom) => set({ syncFrom, activeDialog: 'sync' }),
 
   setSessionPlacement: (sessionPlacement) => set({ sessionPlacement }),
   setDetachedWindow: (isDetachedWindow) => set({ isDetachedWindow }),
@@ -833,7 +852,10 @@ const useStore = create<AppStore>((set, get) => ({
   sftpList: async (sessionId, path) => invoke<SftpListing>('sftp:list', { sessionId, path }),
 
   sftpEnqueue: async (sessionId, files) =>
-    invoke<{ queued: number; directory: string }>('sftp:enqueue', { sessionId, files }),
+    invoke<{ queued: number; directory: string; folders?: number }>('sftp:enqueue', {
+      sessionId,
+      files,
+    }),
 
   sftpUpload: async (sessionId, remoteDirectory, source) =>
     invoke<{ queued: number; directories: number }>('sftp:upload', {

@@ -163,6 +163,44 @@ export class SftpService extends EventEmitter {
   }
 
   /**
+   * Adds downloads whose local paths are already decided — a folder download,
+   * where `planDownload` has laid out the tree and created its folders.
+   *
+   * Unlike `enqueue`, nothing is renamed here: the plan already chose names
+   * that were free, and renaming one file inside a copied folder would break
+   * the copy. A retry still picks a fresh name, as for any download.
+   */
+  enqueueDownloads(
+    sessionId: string,
+    files: Array<{ remotePath: string; localPath: string; size: number }>
+  ): string[] {
+    const profileName = this.options.profileName(sessionId)
+    const ids: string[] = []
+
+    for (const file of files) {
+      const transfer: SftpTransfer = {
+        id: randomUUID(),
+        sessionId,
+        profileName,
+        remotePath: file.remotePath,
+        localPath: file.localPath,
+        size: file.size,
+        transferred: 0,
+        status: 'queued',
+        queuedAt: new Date().toISOString(),
+      }
+
+      this.transfers.push(transfer)
+      ids.push(transfer.id)
+    }
+
+    this.announce()
+    void this.pump(sessionId)
+
+    return ids
+  }
+
+  /**
    * Adds uploads to the queue, behind whatever the session is already doing.
    *
    * Paths arrive exact on both sides: the local file was found by walking what
@@ -367,18 +405,30 @@ const fileNameOf = (fullPath: string): string =>
  * of similarly-named files off devices, and overwriting by default would lose
  * data in a way nobody would notice until they needed it.
  */
-function uniqueLocalPath(directory: string, name: string): string {
+export function uniqueLocalPath(
+  directory: string,
+  name: string,
+  /**
+   * Paths already promised to something else that is not on disk yet — the
+   * other files of a folder download being planned. Compared without case,
+   * because Windows treats `Config` and `config` as the same file.
+   */
+  taken?: ReadonlySet<string>
+): string {
   const safe = sanitiseFileName(name)
+  const free = (path: string) =>
+    !existsSync(path) &&
+    !(taken && [...taken].some(other => other.toLowerCase() === path.toLowerCase()))
   const candidate = join(directory, safe)
 
-  if (!existsSync(candidate)) return candidate
+  if (free(candidate)) return candidate
 
   const extension = extname(safe)
   const stem = extension ? safe.slice(0, -extension.length) : safe
 
   for (let counter = 2; counter < 1000; counter++) {
     const next = join(directory, `${stem} (${counter})${extension}`)
-    if (!existsSync(next)) return next
+    if (free(next)) return next
   }
 
   return join(directory, `${stem} (${Date.now()})${extension}`)
@@ -392,7 +442,7 @@ function uniqueLocalPath(directory: string, name: string): string {
  * separator is dropped and the reserved Windows characters go with it, so the
  * download lands in the folder that was chosen and nowhere else.
  */
-function sanitiseFileName(name: string): string {
+export function sanitiseFileName(name: string): string {
   // Both separators, not just the POSIX one: a name of `..\startup.bat` from a
   // hostile or eccentric device is a Windows path here even though the far end
   // never meant it as one.

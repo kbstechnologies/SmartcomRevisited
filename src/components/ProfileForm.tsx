@@ -4,6 +4,9 @@ import { XMarkIcon, ArrowPathIcon, MagnifyingGlassIcon } from '@heroicons/react/
 import { useStore } from '../store/useStore'
 import SearchableSelect from './SearchableSelect'
 import TagEditor from './TagEditor'
+import RouteFields from './RouteFields'
+import DetailsFields from './DetailsFields'
+import { groupTree } from '../lib/groupTree'
 import { sharedTags } from '../lib/setVisibility'
 import { VAULT_SERVICE } from '@shared/constants'
 import {
@@ -101,6 +104,9 @@ const blankForm = (): FormState => ({
   authMethod: 'password',
   keyPath: undefined,
   keyId: undefined,
+  favorite: false,
+  details: { fields: {} },
+  route: undefined,
   serialPath: undefined,
   baudRate: 115200,
   dataBits: 8,
@@ -256,7 +262,17 @@ export default function ProfileForm({ profile, onClose, onSave }: ProfileFormPro
     setError(null)
     try {
       const { password, passphrase, ...profileFields } = form
-      const saved = await saveProfile({ ...profileFields, id: profile?.id })
+      const { route } = profileFields
+      const saved = await saveProfile({
+        ...profileFields,
+        // Session Manager finds the server by its instance id.
+        host: route?.kind === 'ssm' ? route.instanceId : profileFields.host,
+        details:
+          route?.kind === 'ssm'
+            ? { ...profileFields.details, instanceId: route.instanceId }
+            : profileFields.details,
+        id: profile?.id,
+      })
 
       // Secrets go to the OS-encrypted vault, never into the database.
       if (password) await setSecret(VAULT_SERVICE, `${saved.id}:password`, password)
@@ -400,9 +416,9 @@ export default function ProfileForm({ profile, onClose, onSave }: ProfileFormPro
                 className={inputClass}
               >
                 <option value="">— ungrouped —</option>
-                {groups.map((group) => (
+                {groupTree(groups).map(({ group, path }) => (
                   <option key={group.id} value={group.id}>
-                    {group.name}
+                    {path}
                   </option>
                 ))}
               </select>
@@ -622,8 +638,13 @@ export default function ProfileForm({ profile, onClose, onSave }: ProfileFormPro
             </>
           ) : (
             <>
+              <RouteFields
+                route={form.route}
+                profileId={profile?.id}
+                onChange={(route) => update('route', route)}
+              />
               <div className="flex gap-2">
-                <div className="flex-1">
+                <div className={clsx('flex-1', form.route?.kind === 'ssm' && 'hidden')}>
                   <label className={labelClass}>Host</label>
                   <input
                     value={form.host}
@@ -802,6 +823,8 @@ export default function ProfileForm({ profile, onClose, onSave }: ProfileFormPro
               )}
             </>
           )}
+
+          <DetailsFields details={form.details} onChange={(details) => update('details', details)} />
 
           <div className="pt-2 border-t border-gray-700">
             <label className={labelClass}>Startup script</label>

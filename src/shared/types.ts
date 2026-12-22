@@ -17,6 +17,8 @@ const optionalText = z
 export const ConnectionGroupSchema = z.object({
   id: optionalText,
   name: z.string().min(1),
+  /** Group this one sits inside; top level when absent. */
+  parentId: optionalText,
   description: optionalText,
   color: optionalText,
   /** Manual ordering in the connection list; lower sorts first. */
@@ -53,6 +55,59 @@ export const COMMON_BAUD_RATES = [
   300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600,
 ] as const
 
+/** Most jump hosts one connection may pass through. */
+export const MAX_JUMP_HOSTS = 5
+
+/**
+ * How an SSH connection reaches its host.
+ *
+ * Absent means dialled directly, which is what every connection saved before
+ * this existed does. `unsupported` stands for a route this version cannot
+ * read, such as one synced from a newer install: connecting refuses, because
+ * quietly dialling direct would go around whatever the route was there for.
+ */
+export const RouteSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('direct') }),
+  z.object({
+    kind: z.literal('jump'),
+    /** Saved connections to pass through, nearest first. */
+    hops: z.array(z.string().min(1)).min(1, 'Choose a jump host').max(MAX_JUMP_HOSTS),
+  }),
+  z.object({
+    kind: z.literal('ssm'),
+    awsProfile: z.string().min(1, 'Choose an AWS profile'),
+    region: z.string().min(1, 'Region is required'),
+    /** `i-…` for EC2, `mi-…` for a server registered from elsewhere. */
+    instanceId: z
+      .string()
+      .trim()
+      .regex(/^m?i-[0-9a-f]{8,17}$/, 'Use an instance id such as i-0123456789abcdef0'),
+  }),
+  z.object({ kind: z.literal('unsupported') }),
+])
+export type Route = z.infer<typeof RouteSchema>
+
+export const ENVIRONMENTS = ['production', 'staging', 'development', 'test'] as const
+export type Environment = (typeof ENVIRONMENTS)[number]
+
+/** What a server is, who it belongs to and where it lives. All optional. */
+export const ServerDetailsSchema = z.object({
+  company: optionalText,
+  environment: z
+    .enum(ENVIRONMENTS)
+    .nullish()
+    .transform((value) => value ?? undefined),
+  role: optionalText,
+  location: optionalText,
+  region: optionalText,
+  provider: optionalText,
+  instanceId: optionalText,
+  notes: optionalText,
+  /** The user's own fields, by name. */
+  fields: z.record(z.string()).default({}),
+})
+export type ServerDetails = z.infer<typeof ServerDetailsSchema>
+
 export const ProfileSchema = z
   .object({
     id: optionalText,
@@ -75,6 +130,11 @@ export const ProfileSchema = z
     keyPath: optionalText,
     /** Id of a key managed by Smartcom Revisited; takes precedence over `keyPath`. */
     keyId: optionalText,
+
+    favorite: z.boolean().default(false),
+    details: ServerDetailsSchema.default({}),
+
+    route: RouteSchema.nullish().transform((value) => value ?? undefined),
 
     // --- Serial ---
     /** Device path, e.g. COM3 on Windows or /dev/ttyUSB0 elsewhere. */
